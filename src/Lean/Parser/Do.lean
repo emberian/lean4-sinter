@@ -209,6 +209,20 @@ def doFinally    := leading_parser
 @[builtin_doElem_parser] def doTry    := leading_parser
   "try " >> doSeq >> many (doCatch <|> doCatchMatch) >> optional doFinally
 
+/--
+`do +forward s` marks `s` as forwarding its control-flow effects (`return`,
+`break`, `continue`, `mut`-variable reassignment) out through the enclosing
+wrapper to the surrounding `do` block.
+
+Only valid as the last argument of a function application that itself appears
+as a statement of an outer `do` block, optionally wrapped in `fun` binders.
+Examples:
+* `f a₁ … aₙ (do +forward s)`
+* `f a₁ … aₙ (fun b₁ … bₖ => do +forward s)`
+-/
+@[builtin_term_parser] def doForward := leading_parser
+  atomic ("do " >> posConfigItem) >> ppSpace >> doSeq
+
 /-- `break` exits the surrounding `for` loop. -/
 @[builtin_doElem_parser] def doBreak     := leading_parser "break"
 /-- `continue` skips to the next iteration of the surrounding `for` loop. -/
