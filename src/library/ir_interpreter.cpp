@@ -838,6 +838,9 @@ class interpreter {
         // be backtracked, this cache needs to be local as well.
         decl m_decl;
         native_symbol_cache_entry m_native;
+        // This interpreter keeps the owning cache alive. Never publish
+        // the entry in the process-wide native symbol cache.
+        mutable sinter_meta_cache::entry * m_ready = nullptr;
     };
     // caches symbol lookup successes _and_ failures
     name_hash_map<symbol_cache_entry> m_symbol_cache;
@@ -1064,8 +1067,10 @@ private:
                         return lit_val_str(expr_lit_val(e)).to_obj_arg();
                 }
                 break;
-            case expr_kind::IsShared:
-                return !is_exclusive(var(expr_is_shared_obj(e)).m_obj);
+            case expr_kind::IsShared: {
+                object * o = var(expr_is_shared_obj(e)).m_obj;
+                return is_scalar(o) || !is_exclusive(o);
+            }
             case expr_kind::IsTaggedPtr:
                 return !is_scalar(var(expr_is_tagged_ptr_obj(e)).m_obj);
         }
@@ -1286,12 +1291,22 @@ private:
     }
 
     /** \brief Call the body of `d`, assuming that its arguments have already been pushed */
-    value eval_decl_body(decl const & d) {
+    value eval_decl_body(decl const & d, symbol_cache_entry const * sym = nullptr) {
+        // A successful tick acquired both immutable entry points. Repeated
+        // direct calls can skip lookup and the publication state machine.
+        if (auto * hot = sym ? sym->m_ready : nullptr) {
+            if (!hot->m_shared || !m_sinter->m_shared->m_retired.load(std::memory_order_acquire)) {
+                get_frame().m_jit = hot;
+                check_system();
+                return invoke_sinter(*hot, hot->m_addr);
+            }
+        }
         fn_body const & b = decl_fun_body(d);
         auto * jit = m_sinter ? m_sinter->lookup(d) : nullptr;
         if (jit) {
             get_frame().m_jit = jit;
             if (void * target = tick_sinter(jit)) {
+                if (sym && jit->m_raw && !m_sinter->m_trace) sym->m_ready = jit;
                 check_system();
                 return invoke_sinter(*jit, target);
             }
@@ -1555,7 +1570,7 @@ private:
                 m_arg_stack.push_back(eval_arg(arg));
             }
             push_frame(e.m_decl, old_size);
-            r = eval_decl_body(e.m_decl);
+            r = eval_decl_body(e.m_decl, &e);
         }
         pop_frame(r, t);
         return r;
