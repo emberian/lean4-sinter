@@ -971,7 +971,6 @@ extern "C" LEAN_EXPORT int lean_main(int argc, char ** argv) {
     // see https://github.com/leanprover/lean4/issues/4291
     SetConsoleOutputCP(CP_UTF8);
 #endif
-    auto init_start = std::chrono::steady_clock::now();
 #ifdef LEAN_SINTER_ZYGOTE
     zygote_endpoint endpoint;
     defer_uv = argc >= 2 && !strcmp(argv[1], "--sinter-zygote");
@@ -980,6 +979,7 @@ extern "C" LEAN_EXPORT int lean_main(int argc, char ** argv) {
         if (getenv("LEAN_SINTER_LAKE")) endpoint.await_demand(argv[2]);
     }
 #endif
+    auto init_start = std::chrono::steady_clock::now();
     lean::initializer init;
     second_duration init_time = std::chrono::steady_clock::now() - init_start;
 
