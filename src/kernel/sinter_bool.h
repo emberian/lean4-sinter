@@ -6,6 +6,7 @@ Optional Linux resident reducer. This header is private to type_checker.cpp.
 #include <cstdio>
 #include <string>
 #if defined(__linux__) && defined(__x86_64__)
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <climits>
@@ -691,9 +692,11 @@ public:
         blocked.clear();
         stop();
     }
+    static constexpr int busy = -2;
     int query(environment const & env, expr const & e, char const * path, bool trace,
               expr const * rhs, local_ctx const * ctx) {
-        std::lock_guard<std::mutex> guard(lock);
+        std::unique_lock<std::mutex> guard(lock, std::try_to_lock);
+        if (!guard) return busy;
         using namespace std::chrono;
         auto startTime = steady_clock::now();
         // Siblings and unchecked changes have no ancestry guarantee.
@@ -738,9 +741,9 @@ public:
         }
         // The mutex serializes I/O, but successive queries may come from
         // different Lean threads. Commit only after a complete response.
-        for (auto const & [n,d] : q.added) mark_mt(d.raw());
+        for (auto const & [n,d] : q.added) { mark_mt(n.raw()); mark_mt(d.raw()); }
         sent.merge(q.added);
-        for (auto const & [n,d] : a.added) mark_mt(d.raw());
+        for (auto const & [n,d] : a.added) { mark_mt(n.raw()); mark_mt(d.raw()); }
         audited.merge(a.added);
         remember(env);
         // R2? commits the declaration delta, but supplies no conversion.
@@ -761,33 +764,49 @@ public:
     }
 };
 
-static worker & resident(bool open) {
+using sessions = std::array<worker, 8>;
+
+static sessions & resident(bool open) {
     // An erased declaration must never satisfy an exact delta lookup.
-    static worker closed, pairs;
+    static sessions closed, pairs;
     return open ? pairs : closed;
 }
 #endif
 
 void on_extension(environment const & parent, environment const & child) {
 #if defined(__linux__) && defined(__x86_64__)
-    resident(false).advance(parent, child);
-    resident(true).advance(parent, child);
+    for (bool open : {false, true})
+        for (auto & w : resident(open)) w.advance(parent, child);
 #endif
 }
 
 // Compacted objects are not kept alive by a constant_info reference.
-// Drop both workers' environments and all local references before unmapping.
+// Drop all workers' environments and all local references before unmapping.
 void before_region_free() {
 #if defined(__linux__) && defined(__x86_64__)
-    resident(false).reset();
-    resident(true).reset();
+    for (bool open : {false, true})
+        for (auto & w : resident(open)) w.reset();
 #endif
 }
 
 static int reduce(environment const & env, expr const & term, char const * path, bool trace,
                   expr const * rhs = nullptr, local_ctx const * ctx = nullptr) {
 #if defined(__linux__) && defined(__x86_64__)
-    try { return resident(rhs != nullptr).query(env,term,path,trace,rhs,ctx); }
+    try {
+        // Prefer warm slots. Sequential clients start just one process per protocol.
+        using namespace std::chrono;
+        auto until = steady_clock::now() + seconds(2);
+        for (;;) {
+            for (auto & w : resident(rhs != nullptr)) {
+                int answer = w.query(env,term,path,trace,rhs,ctx);
+                if (answer != worker::busy) return answer;
+            }
+            // Avoid a burst of large kernel reductions on saturation, but never
+            // wait indefinitely: quotation may itself need a predecessor proof.
+            if (steady_clock::now() >= until) return -1;
+            poll(nullptr, 0, 2);
+        }
+    }
     catch (refused const & r) {
         if (trace) std::cerr << "sinter: rejected " << r.reason << "\n";
         return -1;
