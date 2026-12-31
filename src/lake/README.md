@@ -135,6 +135,12 @@ root = "Main"
 
 See `lake help init` or `lake help new` for more details on other template options.
 
+### Rebuilding after edits with Sinter
+
+The Sinter fork supports an interactive build session. Start `lake build-batch hello`, then type `build` and press Enter after each edit. The session reuses the compiler server and Sinter worker while checking the normal build traces on each request. A compiler refusal still permits the normal fallback. The session retains imported data in memory until you quit.
+
+Pass build options and targets after `build-batch`. For a script, send one `build` line at a time and wait for `OK` or `ERR <code>` on stdout before editing files again. Build diagnostics go to stderr. A failed request leaves the session available for corrections and sets the final exit status to 1. Send `quit` or close stdin to stop. Start a new session after changing the toolchain or environment. For a one-shot status check, use `lake build --no-build`.
+
 ## Glossary of Terms
 
 Lake uses a lot of terms common in software development -- like workspace, package, library, executable, target, etc. -- and some more esoteric ones -- like facet. However, whether common or not, these terms mean different things to different people, so it is important to elucidate how Lake defines these terms:

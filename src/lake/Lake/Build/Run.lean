@@ -13,6 +13,7 @@ import Lake.Build.Index
 import Init.Omega
 import Init.Data.String.Search
 import Init.System.Platform
+import Std.Sync.Mutex
 
 /-! # Build Runner
 
@@ -476,20 +477,60 @@ private def Workspace.runBuildCore
 private def shellArg (path : FilePath) : String :=
   "'" ++ path.toString.replace "'" "'\\''" ++ "'"
 
--- Both services are optional and owned by this build. EOF on stdin also
--- stops them when Lake is interrupted before the finally block.
+private structure CompilerServer where
+  cmd : FilePath
+  args : Array String
+  env : Array (String × Option String)
+  cwd : FilePath
+  child : IO.Process.Child {stdin := .piped, stdout := .piped}
+
+private def CompilerServer.stop (s : CompilerServer) : IO Unit := do
+  discard <| (s.child.kill (force := false)).toBaseIO
+  discard s.child.wait
+
+private abbrev ServerRef := IO.Ref (Option CompilerServer)
+private initialize batchDir : IO.Ref (Option (Std.Mutex (FilePath × ServerRef))) ← IO.mkRef none
+
+/-- Keep the compiler's import mappings between requests in a single CLI session.
+The decision service and all module jobs start fresh for each build. -/
+public def withBatchCompiler (act : IO α) : IO α := IO.FS.withTempDir fun dir => do
+  let ref ← IO.mkRef (none : Option CompilerServer)
+  let slot ← Std.Mutex.new (dir, ref)
+  batchDir.set (some slot)
+  try act finally
+    batchDir.set none
+    if let some server ← ref.get then server.stop
+
+private def withServiceDir (act : FilePath → Option ServerRef → IO α) : IO α := do
+  if let some slot ← batchDir.get then
+    let result ← slot.tryAtomically do
+      let (dir, ref) ← get
+      act dir (some ref)
+    if let some a := result then return a
+  IO.FS.withTempDir fun tmp => act tmp none
+
+-- EOF on stdin also stops a service if Lake exits before the finally block.
 private def withBuildService (cmd : FilePath) (args : Array String)
-    (env : Array (String × Option String)) (act : Bool → IO α) : IO α := do
+    (env : Array (String × Option String)) (act : Bool → IO α)
+    (cache? : Option ServerRef := none) : IO α := do
+  let cwd ← IO.currentDir
+  if let some cache := cache? then
+    if let some s ← cache.get then
+      if s.cmd == cmd && s.args == args && s.env == env && s.cwd == cwd &&
+          (← s.child.tryWait).isNone then return ← act true
+      cache.set none
+      s.stop
   let .ok child ← (IO.Process.spawn {
     cmd := cmd.toString, args, stdin := .piped, stdout := .piped
     env := env.push ("LEAN_SINTER_LAKE", "1")
   }).toBaseIO | return ← act false
-  try
-    let ready ← child.stdout.getLine.toBaseIO
-    act (ready.toOption == some "READY\n")
-  finally
-    discard <| (child.kill (force := false)).toBaseIO
-    discard child.wait
+  let server := {cmd, args, env, cwd, child : CompilerServer}
+  let ready := (← child.stdout.getLine.toBaseIO).toOption == some "READY\n"
+  if let some cache := cache? then
+    if ready then
+      cache.set (some server)
+      return ← act true
+  try act ready finally server.stop
 
 /-- Run a build function in the Workspace's context and await the result. -/
 public def Workspace.runBuild
@@ -505,7 +546,7 @@ public def Workspace.runBuild
   let zygote ← pure ((← IO.getEnv "LAKE_SINTER_ZYGOTE") != some "off" &&
     install.lean == install.sysroot / "bin" / "lean") <&&> client.pathExists
   unless daemon || zygote do return ← ws.runBuildCore build cfg
-  IO.FS.withTempDir fun tmp => do
+  withServiceDir fun tmp cache? => do
     let dir ← IO.FS.realPath tmp
     let socket := dir / "sinter.sock"
     let jobs := dir / "lean.sock"
@@ -526,7 +567,7 @@ public def Workspace.runBuild
           withBuildService install.lean
             #["--sinter-zygote", jobs.toString, "--preload-imports", "Init"]
             #[("LEAN_PATH", ws.leanPath.toString), ("LAKE_SINTER_CHECKPOINTS", mode),
-              ("LEAN_SINTER_FUEL", fuel)] act
+              ("LEAN_SINTER_FUEL", fuel)] act cache?
         else act false
       withCompiler fun ready => do
         unless started || ready do return ← ws.runBuildCore build cfg
@@ -537,7 +578,7 @@ public def Workspace.runBuild
         let exportFuel := if ready then "export LEAN_SINTER_FUEL=${LEAN_SINTER_FUEL-65536}\n" else ""
         let clientArgs := if ready then s!"{shellArg client} {shellArg jobs} " else ""
         IO.FS.writeFile launcher s!"#!/bin/sh\n{exportSocket}{exportFuel}exec {clientArgs}{shellArg install.lean} \"$@\"\n"
-        IO.setAccessRights launcher {user := {read := true, execution := true}}
+        IO.setAccessRights launcher {user := {read := true, write := cache?.isSome, execution := true}}
         let env := {ws.lakeEnv with lean := {install with lean := launcher}}
         let localWs : Workspace := {ws with lakeEnv := env}
         localWs.runBuildCore build cfg

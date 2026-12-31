@@ -193,6 +193,92 @@ fi
 unset LEAN_SINTER_WORKER
 sysroot=$("$LAKE" env lean --print-prefix)
 [[ -x $sysroot/providers/bin/sinterc && $(uname -m) == x86_64 ]] || exit 0
+# The session runs real builds, rechecks both the worker and its inputs,
+# and stays usable after a malformed request or a compilation failure.
+(
+  mkdir batch
+  cd batch
+  cp ../lakefile.lean ../Main.lean .
+  echo 'def hello := "one"' > Hello.lean
+  export LEAN_SINTER_WORKER="$PWD/worker" LEAN_SINTER_ZYGOTE_TRACE=1
+  export actual="$sysroot/providers/bin/sinterc"
+  cat > worker <<'WORKER'
+#!/usr/bin/env bash
+set -eu
+if [[ $1 == batch ]]; then echo start >> starts; fi
+exec "$actual" "$@"
+WORKER
+  chmod +x worker
+  coproc builds { exec "$LAKE" build-batch -v hello 2>batch.log; }
+  pid=$builds_PID
+  input=${builds[1]}
+  output=${builds[0]}
+  reply() {
+    printf '%s\n' "$1" >&"$input"
+    read -r -t 60 line <&"$output" || { tail -30 batch.log; return 1; }
+    [[ $line == "$2" ]] || { echo "got $line, expected $2"; tail -30 batch.log; return 1; }
+  }
+  expect() {
+    reply build OK
+    [[ $("$exe") == "Hello, $1!" ]]
+  }
+  reply unknown 'ERR 2'
+  expect one
+  expect one
+  echo 'def hello := "two"' > Hello.lean
+  expect two
+  echo '#check missingBatchName' >> Main.lean
+  reply build 'ERR 1'
+  grep -q missingBatchName batch.log
+  cp ../Main.lean .
+  echo 'def hello := "three"' > Hello.lean
+  expect three
+  [[ $(wc -l < starts) -eq 1 ]]
+  # Replace the launcher at its existing path and preserve the old mtime.
+  cp worker next
+  echo '# changed' >> next
+  touch -r worker next
+  mv next worker
+  expect three
+  [[ $(wc -l < starts) -eq 2 ]]
+  # Compiler refusals keep the protocol alive. Both the object build
+  # and the whole-program fallback see the same process.
+  cat > next <<'WORKER'
+#!/usr/bin/env bash
+set -eu
+echo "$1" >> refused
+[[ $1 == batch ]] || exit 23
+while IFS= read -r request; do echo 'ERR 1'; done
+WORKER
+  chmod +x next
+  mv next worker
+  echo 'def hello := "four"' > Hello.lean
+  expect four
+  grep -q 'falling back to leanc' batch.log
+  [[ $(cat refused) == batch ]]
+  # An invalid reply triggers a fresh, one-shot request.
+  cat > next <<'WORKER'
+#!/usr/bin/env bash
+if [[ $1 == batch ]]; then
+  read -r request
+  echo 'OK invalid'
+  exit 0
+fi
+echo "$1" >> retries
+exec "$actual" "$@"
+WORKER
+  chmod +x next
+  mv next worker
+  echo 'def hello := "five"' > Hello.lean
+  expect five
+  grep -q '^link-mods$' retries
+  [[ $(grep -c '^sinter-zygote: mapped ' batch.log) -eq 1 ]]
+  exec {input}>&-
+  status=0
+  wait "$pid" || status=$?
+  [[ $status == 1 ]]
+)
+
 mkdir plugins
 cd plugins
 cat > lakefile.toml <<'TOML'

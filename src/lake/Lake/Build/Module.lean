@@ -15,6 +15,7 @@ import Lake.Build.Job.Register
 import Lake.Build.Common
 import Lake.Build.Target
 import Init.Omega
+import Std.Sync.Mutex
 
 /-! # Module Build Definitions -/
 
@@ -1607,6 +1608,82 @@ public def sinterWorkerHash (worker : FilePath) : FetchM (Job Hash) := do
   (← readThe BuildStoreRef).fetchOrCreate key do
     Job.async do computeFileHash worker
 
+private structure SinterWorker where
+  path : FilePath
+  hash : Hash
+  cwd : FilePath
+  child : IO.Process.Child {stdin := .piped, stdout := .piped}
+
+private abbrev SinterSlot := Std.Mutex (Option SinterWorker)
+
+private initialize activeSinterBatch : IO.Ref (Option SinterSlot) ← IO.mkRef none
+
+private def SinterWorker.stop (worker : SinterWorker) : IO Unit := do
+  discard <| (worker.child.kill (force := false)).toBaseIO
+  discard worker.child.wait
+
+/-- Share a worker across the sequential builds of the batch CLI. Each request
+still goes through a fresh build store and the ordinary artifact trace checks. -/
+public def withSinterBatch (act : IO α) : IO α := do
+  let slot : SinterSlot ← Std.Mutex.new none
+  activeSinterBatch.set (some slot)
+  try act finally
+    activeSinterBatch.set none
+    if let some worker ← slot.atomically get then worker.stop
+
+private def SinterWorker.request (worker : SinterWorker) (args : Array String) : IO (Option UInt32) := do
+  worker.child.stdin.putStrLn (toJson args).compress
+  worker.child.stdin.flush
+  let line ← worker.child.stdout.getLine
+  if line.startsWith "OK " && (line.drop 3).trimAscii.toString.toNat?.isSome then
+    return some 0
+  if line.startsWith "ERR " then
+    if let some code := (line.drop 4).trimAscii.toString.toNat? then
+      if 0 < code && code ≤ 255 then return some code.toUInt32
+  return none
+
+/-- Submit a job with a fresh temporary output path. A busy or broken pipe
+uses a one-shot process. A valid compiler refusal follows the usual fallback
+and leaves the worker available for later jobs. -/
+public def runSinterWorker (path : FilePath) (hash : Hash) (args : Array String)
+    (output : FilePath) : IO IO.Process.Output := do
+  let fresh := IO.Process.output {cmd := path.toString, args}
+  let some slot ← activeSinterBatch.get | return ← fresh
+  let cwd ← IO.currentDir
+  let result ← slot.tryAtomically do
+    try
+      let worker ← match ← get with
+        | some w => do
+          if w.path == path && w.hash == hash && w.cwd == cwd && (← w.child.tryWait).isNone then
+            pure w
+          else
+            set (none : Option SinterWorker)
+            w.stop
+            start cwd
+        | none => start cwd
+      set (some worker)
+      if let some rc ← worker.request args then
+        if rc != 0 || (← output.pathExists) then return some rc
+    catch _ => pure ()
+    if let some w ← get then
+      set (none : Option SinterWorker)
+      w.stop
+    return none
+  match result with
+  | some (some rc) => return {exitCode := rc, stdout := "", stderr := ""}
+  | none => fresh
+  | some none =>
+    -- Discard partial output from a broken transport before retrying.
+    if ← output.pathExists then IO.FS.removeFile output
+    fresh
+where
+  start (cwd : FilePath) : IO SinterWorker := do
+    let child ← IO.Process.spawn {
+      cmd := path.toString, args := #["batch", "--stdin"]
+      stdin := .piped, stdout := .piped
+    }
+    return {path, hash, cwd, child}
+
 private def Module.recBuildSinterO (mod : Module) : FetchM (Job FilePath) :=
   ensureJob <| withCurrPackage mod.pkg do
   let some worker ← mod.sinterWorker?
@@ -1637,7 +1714,7 @@ private def Module.recBuildSinterO (mod : Module) : FetchM (Job FilePath) :=
       IO.FS.withTempDir fun dir => do
         let tmp := dir / "out.sinter.o"
         logVerbose s!"{worker} compile-mod {src} ({deps.size} dependencies) -o {file}"
-        let out ← IO.Process.output {cmd := worker.toString, args := args ++ #["-o", tmp.toString]}
+        let out ← runSinterWorker worker hash (args ++ #["-o", tmp.toString]) tmp
         unless out.exitCode == 0 && (← tmp.pathExists) do
           error s!"{mod.name}: compile-mod exited with {out.exitCode}: {out.stderr.trimAscii}"
         createParentDirs file

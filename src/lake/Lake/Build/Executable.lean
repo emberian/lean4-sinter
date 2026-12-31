@@ -39,7 +39,7 @@ private def sinterWorker? : FetchM (Option FilePath) := do
   if worker.isAbsolute && (← worker.pathExists) then return some worker
   return none
 
-private def runSinter (worker libDir : FilePath) (inputs : Array FilePath)
+private def runSinter (worker libDir : FilePath) (hash : Hash) (inputs : Array FilePath)
     (output : FilePath) (ffiArgs : Array String) : IO Unit := do
   let threads := (← IO.getEnv "LEAN_NUM_THREADS").bind String.toNat?
   let jobs := max 1 (threads.getD (System.Platform.Internal.getHardwareConcurrency ()).toNat)
@@ -48,7 +48,7 @@ private def runSinter (worker libDir : FilePath) (inputs : Array FilePath)
       #["--allow-partial", "--jobs", toString jobs, "--exe", "-o", output.toString] ++ ffiArgs
     let catalog := libDir / "sinter-catalog.bin"
     let args := if ← catalog.pathExists then args ++ #["--catalog", catalog.toString] else args
-    let result ← IO.Process.output {cmd := worker.toString, args}
+    let result ← runSinterWorker worker hash args output
     unless result.exitCode == 0 && (← output.pathExists) do
       throw <| IO.userError s!"sinterc exited with {result.exitCode}: {result.stderr.trimAscii}"
   let manifest := libDir / "sinter-oleans.txt"
@@ -100,7 +100,7 @@ private def LeanExe.sinterLinkArgs (self : LeanExe) (libs : Array FilePath) :
     args := args ++ #["--link-lib",file.toString]
   return some args
 
-private def LeanExe.linkSinterMods (self : LeanExe) (worker : FilePath)
+private def LeanExe.linkSinterMods (self : LeanExe) (worker : FilePath) (hash : Hash)
     (mods : Array Module) (tmp : FilePath) : JobM Bool := do
   let jobs ← mods.mapM fun m => m.sinterO.fetch
   let job := Job.collectArray jobs "Sinter objects"
@@ -109,7 +109,7 @@ private def LeanExe.linkSinterMods (self : LeanExe) (worker : FilePath)
     return false
   discard <| job.await
   let args := #["link-mods"] ++ objects.map toString ++ #["--entry", "main", "-o", tmp.toString]
-  let result ← (IO.Process.output {cmd := worker.toString, args}).toBaseIO
+  let result ← (runSinterWorker worker hash args tmp).toBaseIO
   unless result.toOption.any (·.exitCode == 0) && (← tmp.pathExists) do
     logVerbose s!"{self.name}: link-mods refused, falling back to compile-olean"
     return false
@@ -144,11 +144,11 @@ private def LeanExe.trySinter (self : LeanExe) (worker : FilePath) (workerJob : 
     let whole := dir / "whole"
     -- link-mods has a static x86-64 process ABI and no external libraries.
     let separate ← if ffiArgs == #["--allow-ffi"] then
-        self.linkSinterMods worker mods linked
+        self.linkSinterMods worker hash mods linked
       else pure false
     unless separate do
       let libDir ← getLeanLibDir
-      if let .error e ← (runSinter worker libDir inputs whole ffiArgs).toBaseIO then
+      if let .error e ← (runSinter worker libDir hash inputs whole ffiArgs).toBaseIO then
         logVerbose s!"{self.name}: {e}, falling back to leanc"
         return none
     let art ← buildArtifactUnlessUpToDate self.file (ext := FilePath.exeExtension)
