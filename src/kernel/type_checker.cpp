@@ -22,11 +22,17 @@ Author: Leonardo de Moura
 #include "kernel/for_each_fn.h"
 #include "kernel/quot.h"
 #include "kernel/inductive.h"
+#include "kernel/sinter_bool.h"
 
 namespace lean {
 static name * g_kernel_fresh = nullptr;
 static expr * g_dont_care    = nullptr;
 static name * g_bool_true    = nullptr;
+static name * g_bool_false   = nullptr;
+static std::string g_sinter_path;
+static bool g_sinter_trust_worker = false;
+static bool g_sinter_trace = false;
+static unsigned g_sinter_fuel = 512;
 static name * g_eager_reduce = nullptr;
 /* Upper bound (in bytes) on the numerals the kernel computes while reducing `Nat`
    literals (see `reduce_nat`). Protects the kernel from spending unbounded memory
@@ -454,6 +460,7 @@ static bool is_let_fvar(local_ctx const & lctx, expr const & e) {
     If `cheap == true`, then we don't perform delta-reduction when reducing major premise of recursors and projections.
     We also do not cache results. */
 expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
+    sinter::tick();
     scope_rec_depth guard;
     check_system("type checker: whnf", /* do_check_interrupted */ true);
 
@@ -1142,14 +1149,49 @@ bool type_checker::is_def_eq_core(expr const & t, expr const & s) {
     lbool r = quick_is_def_eq(t, s);
     if (r != l_undef) return r == l_true;
 
-    // Very basic support for proofs by reflection. If `t` has no free variables and `s` is `Bool.true`,
-    // we fully reduce `t` and check whether result is `s`.
-    // This code path is taken in particular when using the `decide` tactic, which produces
-    // proof terms of the form `Eq.refl true : decide p = true`.
-    if ((!has_fvar(t) || m_eager_reduce) && is_constant(s, *g_bool_true)) {
-        if (is_constant(whnf(t), *g_bool_true)) {
-            return true;
+    // Keep the upstream path when disabled, under binders or inside
+    // another cheap probe. The budget spans nested whnf and delta steps.
+    auto literal = [](expr const & e) {
+        return is_constant(e) && empty(const_levels(e)) &&
+            (const_name(e) == *g_bool_true || const_name(e) == *g_bool_false);
+    };
+    bool right = literal(s);
+    if (!g_sinter_path.empty() && !sinter::in_stock && !sinter::fuel &&
+        (right || literal(t)) && sinter::ground(right ? t : s)) {
+        expr const & term = right ? t : s;
+        expr const & target = right ? s : t;
+        try {
+            unsigned left = g_sinter_fuel;
+            flet<unsigned *> bounded(sinter::fuel, &left);
+            if (whnf(term) == target) return true;
+        } catch (sinter::exhausted const &) {
+            if (g_sinter_trace)
+                std::fprintf(stderr, "sinter: budget side=%s want=%d\n", right ? "right" : "left",
+                    const_name(target) == *g_bool_true);
+            flet<bool> disable(sinter::in_stock, true);
+            int bit = -1;
+            try {
+                if (!literal(term) && is_constant(whnf(infer(term)), name("Bool")))
+                    bit = sinter::reduce(env(), term, g_sinter_path.c_str(), g_sinter_trace);
+            } catch (kernel_exception const &) {
+                // A failed type probe supplies no information about equality.
+            }
+            // The worker returns a bit, not a proof. Only an explicit opt-in
+            // admits the worker and its code generator to the trusted base.
+            // Otherwise recompute with the original checker before caching.
+            if (bit >= 0 && g_sinter_trust_worker) {
+                expr value = mk_const(bit ? *g_bool_true : *g_bool_false);
+                m_st->m_whnf.insert(mk_pair(term, value));
+                return value == target;
+            }
+            if (g_sinter_trace && bit < 0) std::fprintf(stderr, "sinter: fallback\n");
+            expr actual = whnf(term);
+            if (g_sinter_trace && bit >= 0 && actual != mk_const(bit ? *g_bool_true : *g_bool_false))
+                std::fprintf(stderr, "sinter: worker disagrees with kernel\n");
+            if (actual == target) return true;
         }
+    } else if ((!has_fvar(t) || m_eager_reduce) && is_constant(s, *g_bool_true)) {
+        if (is_constant(whnf(t), *g_bool_true)) return true;
     }
 
     r = is_def_eq_proof_irrel(t, s);
@@ -1255,6 +1297,16 @@ void initialize_type_checker() {
     mark_persistent(g_kernel_fresh->raw());
     g_bool_true    = new name{"Bool", "true"};
     mark_persistent(g_bool_true->raw());
+    g_bool_false = new name{"Bool", "false"};
+    mark_persistent(g_bool_false->raw());
+#if defined(__linux__) && defined(__x86_64__)
+    char const * path = getenv("LEAN_SINTER_WORKER");
+    g_sinter_path = path && *path == '/' ? path : "";
+    char const * trust = std::getenv("LEAN_SINTER_TRUST_WORKER");
+    g_sinter_trust_worker = trust && trust[0] == '1' && trust[1] == 0;
+    g_sinter_trace = getenv("LEAN_SINTER_TRACE") != nullptr;
+    g_sinter_fuel = static_cast<unsigned>(std::min<size_t>(65536, read_nat_size_env("LEAN_SINTER_FUEL", 512)));
+#endif
     g_eager_reduce = new name{"eagerReduce"};
     g_dont_care    = new_persistent_expr_const("dontcare");
     g_nat_zero     = new_persistent_expr_const({"Nat", "zero"});
@@ -1280,6 +1332,7 @@ void initialize_type_checker() {
 void finalize_type_checker() {
     delete g_kernel_fresh;
     delete g_bool_true;
+    delete g_bool_false;
     delete g_eager_reduce;
     delete g_dont_care;
     delete g_nat_succ;

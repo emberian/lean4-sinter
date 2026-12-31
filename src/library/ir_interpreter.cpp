@@ -27,6 +27,17 @@ functions, which have a (relatively) homogeneous ABI that we can use without run
 `call/lookup_symbol` below.
 
 */
+#include <atomic>
+#include <bit>
+#include <cstring>
+#include <mutex>
+#include <utility>
+#if defined(__linux__) && defined(__x86_64__)
+#include <limits.h>
+#include <unistd.h>
+#endif
+#include <cstdlib>
+#include <unordered_map>
 #include <string>
 #include <vector>
 #include <memory>
@@ -459,7 +470,148 @@ void reset_non_native_modules() {
     g_non_native_modules->clear();
 }
 
+// A plugin registers only after its Lean initializers succeed. Lean pins plugins for
+// process lifetime. Both interfaces borrow an IR.Decl and return a boxed target.
+// The provider must pin code reachable from closures that escape the interpreter.
+struct sinter_meta_api_v1 {
+    void * (*create)();
+    void * (*compile)(void *, b_obj_arg);
+    void (*destroy)(void *);
+};
+struct sinter_meta_api_v2 {
+    sinter_meta_api_v1 boxed;
+    void * (*compile_pair)(void *, b_obj_arg, void ** raw);
+};
+static std::atomic<sinter_meta_api_v1 const *> g_sinter_meta_v1{nullptr};
+static std::atomic<sinter_meta_api_v2 const *> g_sinter_meta{nullptr};
+
+extern "C" LEAN_EXPORT void lean_register_sinter_meta_v1(sinter_meta_api_v1 const * api) {
+    if (api && api->create && api->compile && api->destroy)
+        g_sinter_meta_v1.store(api, std::memory_order_release);
+}
+
+extern "C" LEAN_EXPORT void lean_register_sinter_meta_v2(sinter_meta_api_v2 const * api) {
+    if (api && api->boxed.create && api->compile_pair && api->boxed.destroy)
+        g_sinter_meta.store(api, std::memory_order_release);
+}
+
+// A missing provider is an ordinary interpreter-only installation. Never
+// search the working directory. Keep successful loads pinned like Lean plugins.
+static void load_sinter_meta() {
+#if defined(__linux__) && defined(__x86_64__)
+    if (g_sinter_meta.load(std::memory_order_acquire) ||
+        g_sinter_meta_v1.load(std::memory_order_acquire)) return;
+    static thread_local bool initializing = false;
+    if (initializing) return; // Initialization may itself need the interpreter.
+    flet<bool> guard(initializing, true);
+    static std::once_flag once;
+    std::call_once(once, [] {
+        std::string path;
+        if (auto lib = std::getenv("LEAN_SINTER_META_LIB")) {
+            if (!*lib) return;
+            path = lib;
+        } else {
+            char exe[PATH_MAX];
+            ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe));
+            if (n <= 0 || n >= static_cast<ssize_t>(sizeof(exe))) return;
+            path.assign(exe, n);
+            path.resize(path.rfind('/') + 1);
+            path += "../lib/lean/libsinter_meta_jit.so";
+        }
+        void * handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!handle) return;
+        auto init = reinterpret_cast<object * (*)(uint8_t)>(
+            dlsym(handle, "initialize_sinter_meta_jit"));
+        if (!init) { dlclose(handle); return; }
+        object * result = init(1);
+        dec(result); // Only successful initialization registers a provider.
+    });
+#endif
+}
+
+// Each supported IR slot is one integer-class word. Read its representation
+// without inspecting an inactive union member. RDI is the unused arena table.
+// All arguments are copied before the call, which may reenter the interpreter.
+template<size_t> using sinter_word = uint64;
+template<size_t... I>
+static uint64 call_sinter_raw(void * target, value const * args, std::index_sequence<I...>) {
+    using fn = uint64 (*)(void *, sinter_word<I>...);
+    return reinterpret_cast<fn>(target)(nullptr, std::bit_cast<uint64>(args[I])...);
+}
+
+template<size_t N>
+static uint64 sinter_call(void * target, value const * args) {
+    return call_sinter_raw(target, args, std::make_index_sequence<N>{});
+}
+
+struct sinter_meta_cache {
+    static constexpr unsigned threshold = 4;
+    struct entry {
+        decl m_decl; // pin the exact IR, including boxed closure bodies
+        unsigned m_calls = 0;
+        void * m_addr = nullptr;
+        void * m_raw = nullptr;
+        size_t m_hits = 0;
+        bool m_retry = false;
+
+        bool pending() const { return m_calls < threshold || m_retry; }
+    };
+    sinter_meta_api_v1 const * m_api;
+    sinter_meta_api_v2 const * m_v2;
+    void * m_context;
+    bool m_trace;
+    bool m_trace_abi;
+    std::unordered_map<object *, entry> m_entries;
+
+    sinter_meta_cache(sinter_meta_api_v1 const * api, sinter_meta_api_v2 const * v2):
+        m_api(api), m_v2(v2), m_context(api->create()) {
+        auto trace = std::getenv("SINTER_META_TRACE");
+        m_trace = trace != nullptr;
+        m_trace_abi = trace && std::strcmp(trace, "abi") == 0;
+    }
+    ~sinter_meta_cache() {
+        if (m_trace) {
+            for (auto const & kv : m_entries) {
+                auto const & e = kv.second;
+                if (e.m_calls >= threshold) {
+                    sstream msg;
+                    msg << "[sinter-meta] " << decl_fun_id(e.m_decl)
+                        << (e.m_addr ? " native" : " fallback") << " hits=" << e.m_hits;
+                    if (e.m_raw && m_trace_abi)
+                        msg << " raw arity=" << decl_params(e.m_decl).size();
+                    fprintf(stderr, "%s\n", msg.str().c_str());
+                }
+            }
+        }
+        if (m_context) m_api->destroy(m_context);
+    }
+
+    entry * lookup(decl const & d) {
+        if (!m_context || decl_params(d).size() == 0 || decl_params(d).size() > 16) return nullptr;
+        auto it = m_entries.find(d.raw());
+        if (it != m_entries.end()) return &it->second;
+        if (m_entries.size() >= 8192) return nullptr;
+        return &m_entries.emplace(d.raw(), entry{d}).first->second;
+    }
+
+    // Both a mid-loop transfer and a new call arrive here with live parameter slots.
+    void * tick(entry & e, entry * caller) {
+        if (e.m_retry || (e.m_calls < threshold && ++e.m_calls == threshold)) {
+            e.m_retry = false;
+            e.m_addr = m_v2 ? m_v2->compile_pair(m_context, e.m_decl.raw(), &e.m_raw)
+                            : m_api->compile(m_context, e.m_decl.raw());
+            // A previously rejected caller may now link this callee. Only a
+            // successful publication can invalidate its negative cache entry.
+            if (e.m_addr && caller && !caller->m_addr && caller->m_calls == threshold)
+                caller->m_retry = true;
+        }
+        if (e.m_addr && m_trace) ++e.m_hits;
+        return e.m_addr;
+    }
+};
+
 class interpreter {
+    std::unique_ptr<sinter_meta_cache> m_sinter;
     // stack of IR variable slots
     std::vector<value> m_arg_stack;
     // stack of join points
@@ -469,6 +621,7 @@ class interpreter {
         // base pointers into the stack above
         size_t m_arg_bp;
         size_t m_jp_bp;
+        sinter_meta_cache::entry * m_jit = nullptr;
 
         frame(name const & mFn, size_t mArgBp, size_t mJpBp) : m_fn(mFn), m_arg_bp(mArgBp), m_jp_bp(mJpBp) {}
     };
@@ -736,7 +889,40 @@ private:
         }
     }
 
-    value eval_body(fn_body const & b0) {
+    void * tick_sinter(sinter_meta_cache::entry & e) {
+        size_t n = m_call_stack.size();
+        return m_sinter->tick(e, n > 1 ? m_call_stack[n-2].m_jit : nullptr);
+    }
+
+    // Keep both entries out of m_native. Escaping closures need a code pin.
+    value invoke_sinter(sinter_meta_cache::entry const & e, void * target) {
+        auto const & d = e.m_decl;
+        auto const & ps = decl_params(d);
+        if (e.m_raw) {
+            static constexpr uint64 (*calls[])(void *, value const *) = {
+                nullptr, sinter_call<1>, sinter_call<2>, sinter_call<3>, sinter_call<4>,
+                sinter_call<5>, sinter_call<6>, sinter_call<7>, sinter_call<8>,
+                sinter_call<9>, sinter_call<10>, sinter_call<11>, sinter_call<12>,
+                sinter_call<13>, sinter_call<14>, sinter_call<15>, sinter_call<16>
+            };
+            uint64 bits = calls[ps.size()](e.m_raw, m_arg_stack.data() + get_frame().m_arg_bp);
+            return type_is_scalar(decl_type(d)) ? value(bits) : value(reinterpret_cast<object *>(bits));
+        }
+        // Compatibility with providers that implement only the v1 boxed API.
+        object * args[16];
+        for (size_t i = 0; i < ps.size(); ++i) {
+            args[i] = box_t(m_arg_stack[get_frame().m_arg_bp + i], param_type(ps[i]));
+            if (param_borrow(ps[i])) inc(args[i]);
+        }
+        object * o = curry(target, ps.size(), args);
+        type t = decl_type(d);
+        if (!type_is_scalar(t)) return o;
+        value r = unbox_t(o, t);
+        dec(o);
+        return r;
+    }
+
+    value eval_body(fn_body const & b0, sinter_meta_cache::entry * jit) {
         check_system();
 
         // make reference reassignable...
@@ -766,6 +952,10 @@ private:
                         m_arg_stack.resize(old_size);
                         b = b0;
                         check_system();
+                        if (jit && jit->pending()) {
+                            if (void * target = tick_sinter(*jit))
+                                return invoke_sinter(*jit, target);
+                        }
                         break;
                     }
                     value v = eval_expr(fn_body_vdecl_expr(b), fn_body_vdecl_type(b));
@@ -893,9 +1083,17 @@ private:
     /** \brief Call the body of `d`, assuming that its arguments have already been pushed */
     value eval_decl_body(decl const & d) {
         fn_body const & b = decl_fun_body(d);
+        auto * jit = m_sinter ? m_sinter->lookup(d) : nullptr;
+        if (jit) {
+            get_frame().m_jit = jit;
+            if (void * target = tick_sinter(*jit)) {
+                check_system();
+                return invoke_sinter(*jit, target);
+            }
+        }
         m_arg_stack.resize(get_frame().m_arg_bp + decl_max_var(d).get_small_value());
         m_jp_stack.resize(get_frame().m_jp_bp + decl_max_jp(d).get_small_value());
-        return eval_body(b);
+        return eval_body(b, jit);
     }
 
     // specify argument base pointer explicitly because we've usually already pushed some function arguments
@@ -1223,6 +1421,13 @@ private:
 public:
     explicit interpreter(elab_environment const & env, options const & opts) : m_env(env), m_opts(opts) {
         m_prefer_native = opts.get_bool(*g_interpreter_prefer_native, LEAN_DEFAULT_INTERPRETER_PREFER_NATIVE);
+        auto disabled = std::getenv("LEAN_SINTER_DISABLE");
+        if (m_prefer_native && !(disabled && std::strcmp(disabled, "1") == 0)) {
+            load_sinter_meta();
+            auto v2 = g_sinter_meta.load(std::memory_order_acquire);
+            auto api = v2 ? &v2->boxed : g_sinter_meta_v1.load(std::memory_order_acquire);
+            if (api) m_sinter = std::make_unique<sinter_meta_cache>(api, v2);
+        }
     }
 
     interpreter(interpreter const &) = delete;
