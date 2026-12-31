@@ -71,6 +71,90 @@ test_run -R build interpreted
 test_cmd_out 'Hello, world!' .lake/build/bin/interpreted
 test_exp "$(wc -l < attempts)" -eq 4
 
+# A module build produces a self-contained object. Consumers read its header.
+if [[ $(uname -m) == x86_64 ]]; then
+(
+  mkdir separate
+  cd separate
+  cat > lakefile.toml <<'TOML'
+name = "separate"
+[[lean_lib]]
+name = "Lib"
+[[lean_exe]]
+name = "separate"
+root = "Main"
+TOML
+  mkdir Lib
+  echo 'def scale (x : Nat) := Nat.mul x 3' > Lib/Base.lean
+  printf 'import Lib.Base\ndef step (x : Nat) := scale x\n' > Lib.lean
+  printf 'import Lib\ndef main : IO UInt32 := pure 42\n' > Main.lean
+  cat > worker <<'WORKER'
+#!/usr/bin/env bash
+set -eu
+echo "$*" >> calls
+case "$1" in
+  compile-mod)
+    [[ $2 == */Base.olean || " $* " == *" --deps "* ]]
+    if [[ $2 == */Main.olean ]]; then
+      [[ " $* " == *"/Lib.sinter.o "* && " $* " == *"/Base.sinter.o "* ]]
+      [[ ! -e refuse-module ]] || exit 2
+    fi
+    while [[ $1 != -o ]]; do shift; done
+    [[ $2 == *.sinter.o ]]
+    printf 'SINTMOD1' > "$2"
+    ;;
+  link-mods)
+    [[ $2 == */Base.sinter.o && $3 == */Lib.sinter.o && $4 == */Main.sinter.o ]]
+    [[ $5 == --entry && $6 == main && $7 == -o ]]
+    printf '#!/bin/sh\necho linked\n' > "$8"
+    [[ ! -e refuse-link ]] || exit 3
+    ;;
+  compile-olean)
+    while [[ $1 != -o ]]; do shift; done
+    printf '#!/bin/sh\necho whole\n' > "$2"
+    ;;
+  *) exit 1 ;;
+esac
+WORKER
+  chmod +x worker
+  export LEAN_SINTER_WORKER="$PWD/worker"
+  exe=.lake/build/bin/separate
+  test_run build separate
+  test_cmd_out linked "$exe"
+  test_exp -s .lake/build/ir/Lib/Base.sinter.o.trace
+  test_exp "$(grep -c '^compile-mod ' calls)" -eq 3
+  test_run build +Lib.Base:sinter.o separate --no-build
+  test_run build separate
+  test_exp "$(wc -l < calls)" -eq 4
+
+  # Only Main changes. Both imported objects must be reused.
+  sed_i 's/pure 42/pure 43/' Main.lean
+  test_run build separate
+  test_exp "$(grep -c '^compile-mod ' calls)" -eq 4
+  test_exp "$(grep -c '^link-mods ' calls)" -eq 2
+
+  touch refuse-link
+  sed_i 's/pure 43/pure 44/' Main.lean
+  test_run build separate
+  test_cmd_out whole "$exe"
+  test_run build separate --no-build
+  test_exp "$(grep -c '^compile-olean ' calls)" -eq 1
+  rm refuse-link
+  touch refuse-module
+  sed_i 's/pure 44/pure 45/' Main.lean
+  test_run build separate
+  test_cmd_out whole "$exe"
+  test_exp "$(grep -c '^link-mods ' calls)" -eq 3
+  test_exp "$(grep -c '^compile-olean ' calls)" -eq 2
+  rm refuse-module
+  echo '# replaced' >> worker
+  : > calls
+  test_run build separate
+  test_exp "$(grep -c '^compile-mod ' calls)" -eq 3
+  test_cmd_out linked "$exe"
+)
+fi
+
 # Exercise the installed native worker when testing a Sinter toolchain.
 unset LEAN_SINTER_WORKER
 sysroot=$("$LAKE" env lean --print-prefix)

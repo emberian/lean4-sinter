@@ -11,6 +11,7 @@ import Lake.Build.Job.Register
 import Lake.Build.Target.Fetch
 import Lake.Build.Common
 import Lake.Build.Infos
+import Lake.Build.Module
 
 namespace Lake
 open System (FilePath)
@@ -99,14 +100,31 @@ private def LeanExe.sinterLinkArgs (self : LeanExe) (libs : Array FilePath) :
     args := args ++ #["--link-lib",file.toString]
   return some args
 
+private def LeanExe.linkSinterMods (self : LeanExe) (worker : FilePath)
+    (mods : Array Module) (tmp : FilePath) : JobM Bool := do
+  let jobs ← mods.mapM fun m => m.sinterO.fetch
+  let job := Job.collectArray jobs "Sinter objects"
+  let some objects ← job.waitUnlessCanceled? | do
+    logVerbose s!"{self.name}: module compilation unavailable, falling back to compile-olean"
+    return false
+  discard <| job.await
+  let args := #["link-mods"] ++ objects.map toString ++ #["--entry", "main", "-o", tmp.toString]
+  let result ← (IO.Process.output {cmd := worker.toString, args}).toBaseIO
+  unless result.toOption.any (·.exitCode == 0) && (← tmp.pathExists) do
+    logVerbose s!"{self.name}: link-mods refused, falling back to compile-olean"
+    return false
+  return true
+
 private def LeanExe.trySinter (self : LeanExe) (worker : FilePath)
-    (inputs libs : Array FilePath) : JobM (Option FilePath) := do
+    (mods : Array Module) (inputs libs : Array FilePath) : JobM (Option FilePath) := do
   let some ffiArgs ← self.sinterLinkArgs libs | return none
   addPureTrace ffiArgs "Sinter shared libraries"
   addLeanTrace
   addPlatformTrace
-  addPureTrace "sinterc compile-olean --allow-partial --exe"
-  let .ok hash ← (computeFileHash worker).toBaseIO | return none
+  -- Both paths consume the same ordered inputs. Keep a successful fallback
+  -- cached until an input, policy or worker changes.
+  addPureTrace "sinterc compile-mod + link-mods or compile-olean --allow-partial --exe"
+  let some hash ← (← sinterWorkerHash worker).waitUnlessCanceled? | return none
   addTrace (.ofHash hash worker.toString)
   -- The module system can change a private definition without changing
   -- the public olean. Sinter reads both companions when they are present.
@@ -122,16 +140,25 @@ private def LeanExe.trySinter (self : LeanExe) (worker : FilePath)
   if ← getNoBuild then return none
   -- Keep a previous leanc output and its trace intact on compiler refusal.
   IO.FS.withTempDir fun dir => do
-    let tmp := dir / self.fileName
-    let libDir ← getLeanLibDir
-    if let .error e ← (runSinter worker libDir inputs tmp ffiArgs).toBaseIO then
-      logVerbose s!"{self.name}: {e}, falling back to leanc"
-      return none
+    let linked := dir / "linked"
+    let whole := dir / "whole"
+    -- link-mods has a static x86-64 process ABI and no external libraries.
+    let separate ← if ffiArgs == #["--allow-ffi"] then
+        self.linkSinterMods worker mods linked
+      else pure false
+    unless separate do
+      let libDir ← getLeanLibDir
+      if let .error e ← (runSinter worker libDir inputs whole ffiArgs).toBaseIO then
+        logVerbose s!"{self.name}: {e}, falling back to leanc"
+        return none
     let art ← buildArtifactUnlessUpToDate self.file (ext := FilePath.exeExtension)
         (exe := true) (restore := true) do
-      logVerbose s!"{worker} compile-olean ({inputs.size} modules) --exe -o {self.file}"
+      if separate then
+        logVerbose s!"{worker} link-mods ({mods.size} modules) --entry main -o {self.file}"
+      else
+        logVerbose s!"{worker} compile-olean ({inputs.size} modules) --exe -o {self.file}"
       createParentDirs self.file
-      copyFile tmp self.file
+      copyFile (if separate then linked else whole) self.file
       let rx := {read := true, execution := true : IO.AccessRight}
       IO.setAccessRights self.file ⟨{rx with write := true}, rx, rx⟩
     return some art.path
@@ -162,7 +189,8 @@ def LeanExe.recBuildExe (self : LeanExe) : FetchM (Job FilePath) :=
   sharedJob.bindM (sync := true) fun dynlibs =>
   externalJob.bindM (sync := true) fun externs =>
   (Job.collectArray (jobs.push rootJob) "oleans").bindM fun inputs => do
-    if let some file ← self.trySinter worker inputs (dynlibs.map (·.path) ++ externs) then
+    let libs := dynlibs.map (·.path) ++ externs
+    if let some file ← self.trySinter worker (imports.push root) inputs libs then
       return .ofTask <| .pure <| .ok file {trace := ← getTrace}
     newTrace
     self.buildWithLeanc

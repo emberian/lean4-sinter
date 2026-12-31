@@ -77,6 +77,11 @@ public instance : ToString (OptDataKind α) := ⟨(·.name.toString)⟩
 
 end OptDataKind
 
+public opaque OpenFacetOut (facet : Name) : Type := Unit
+
+/-- The separate compilation facet for a Lean module. -/
+public abbrev Module.sinterOFacet := `module.sinter.o
+
 /--
 The open type family which maps a Lake facet to its output type.
 For example, a `FilePath` for the `module.olean` facet.
@@ -84,7 +89,11 @@ For example, a `FilePath` for the `module.olean` facet.
 It is an open type, meaning additional mappings can be add lazily
 as needed (via `facet_data`).
 -/
-public opaque FacetOut (facet : Name) : Type
+@[expose] public def FacetOut (facet : Name) : Type :=
+  if facet == Module.sinterOFacet then System.FilePath else OpenFacetOut facet
+
+-- Keep this built-in mapping definitional, without a new open-family assumption.
+public instance : FamilyDef FacetOut Module.sinterOFacet System.FilePath := ⟨by simp [FacetOut]⟩
 
 /--
 The open type family which maps a Lake facet kind and name to its output type.

@@ -1596,6 +1596,58 @@ public def Module.oFacetConfig : ModuleFacetConfig oFacet :=
     | .default | .c => mod.co.fetch
     | .llvm => mod.bco.fetch
 
+/-- A checked object, including its independently readable interface prefix. -/
+public abbrev Module.sinterO (mod : Module) := mod.facetCore sinterOFacet
+
+/-- Share one content hash per worker across all modules in a build. -/
+public def sinterWorkerHash (worker : FilePath) : FetchM (Job Hash) := do
+  let key := BuildKey.facet (.module (.mkSimple worker.toString)) Module.depHashFacet
+  letI : FamilyDef BuildData key Hash :=
+    ⟨show FacetOut Module.depHashFacet = Hash from FamilyOut.fam_eq⟩
+  (← readThe BuildStoreRef).fetchOrCreate key do
+    Job.async do computeFileHash worker
+
+private def Module.recBuildSinterO (mod : Module) : FetchM (Job FilePath) :=
+  ensureJob <| withCurrPackage mod.pkg do
+  let some worker ← mod.sinterWorker?
+    | error s!"{mod.name}: no suitable Sinter worker"
+  let workerJob ← sinterWorkerHash worker
+  let input ← mod.olean.fetch
+  -- An exported definition can refer directly to an indirect import.
+  let imports ← (← mod.transImports.fetch).await
+  -- Each object is also fetched directly by the link job. Propagate just
+  -- the trace here so a diamond does not duplicate logs along every path.
+  let deps ← imports.mapM fun m => return (← m.sinterO.fetch).renew
+  let objects := Job.collectArray deps "Sinter interfaces"
+  workerJob.bindM (sync := true) fun hash =>
+  objects.bindM (sync := true) fun deps =>
+  input.mapM fun src => do
+    addLeanTrace
+    addPlatformTrace
+    addTrace (.ofHash hash worker.toString)
+    addPureTrace "sinterc compile-mod"
+    for ext in ["server", "private"] do
+      let file := src.addExtension ext
+      if ← file.pathExists then addTrace (← fetchFileTrace file)
+    let file := mod.irPath "sinter.o"
+    let args := #["compile-mod", src.toString] ++
+      (if deps.isEmpty then #[] else #["--deps"] ++ deps.map toString)
+    let art ← buildArtifactUnlessUpToDate file (ext := "sinter.o") (restore := true) do
+      -- Only publish the object. The worker reads the interface from its prefix.
+      IO.FS.withTempDir fun dir => do
+        let tmp := dir / "out.sinter.o"
+        logVerbose s!"{worker} compile-mod {src} ({deps.size} dependencies) -o {file}"
+        let out ← IO.Process.output {cmd := worker.toString, args := args ++ #["-o", tmp.toString]}
+        unless out.exitCode == 0 && (← tmp.pathExists) do
+          error s!"{mod.name}: compile-mod exited with {out.exitCode}: {out.stderr.trimAscii}"
+        createParentDirs file
+        copyFile tmp file
+    return art.path
+
+/-- The module object facet is also available via `lake build +Name:sinter.o`. -/
+public def Module.sinterOFacetConfig : ModuleFacetConfig sinterOFacet :=
+  mkFacetJobConfig recBuildSinterO
+
 def recComputeModuleLinkInfo
   (root : Module) (shouldExport : Bool)
 : FetchM (Job ModuleLinkInfo) := ensureJob do
@@ -1754,6 +1806,7 @@ public def Module.initFacetConfigs : DNameMap ModuleFacetConfig :=
   |>.insert coExportFacet coExportFacetConfig
   |>.insert coNoExportFacet coNoExportFacetConfig
   |>.insert bcoFacet bcoFacetConfig
+  |>.insert sinterOFacet sinterOFacetConfig
   |>.insert oFacet oFacetConfig
   |>.insert oExportFacet oExportFacetConfig
   |>.insert oNoExportFacet oNoExportFacetConfig
