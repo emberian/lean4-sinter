@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 source ../common.sh
 [[ $UNAME == Linux ]] || exit 0
+LAKE="$LAKE" bash zygote.sh
 
 mkdir -p work
 dir=$(mktemp -d "$PWD/work/test.XXXXXXXX")

@@ -561,9 +561,6 @@ def noIRError :=
 def noIRSigError :=
   "No `.ir.sig` generated. Ensure the module system is enabled."
 
-def noCError :=
-  "No `.c` generated. This may be a bug in Lean or Lake."
-
 /-- Computes the import artifacts and transitive import trace of a module's imports. -/
 def Module.computeExportInfo (mod : Module) : FetchM (Job ModuleExportInfo) := do
   (← mod.elabArts.fetch).mapM (sync := true) fun arts => do
@@ -644,6 +641,26 @@ public def Module.importAllArtsFacetConfig : ModuleFacetConfig importAllArtsFace
   mkFacetJobConfig fun mod =>
     return (← mod.metaExportInfo.fetch).mapOk (sync := true) fun i s =>
       .ok i.arts {s with trace := i.allArtsTrace}
+
+private def Module.sinterWorker? (mod : Module) : FetchM (Option FilePath) := do
+  unless Platform.isLinux && Platform.target.startsWith "x86_64" &&
+      (← IO.getEnv "LAKE_SINTER_BACKEND") != some "off" do return none
+  let #[facet] := mod.nativeFacets true | return none
+  unless facet.name == Module.oExportFacet && mod.backend != .llvm &&
+      mod.lib.moreLinkObjs.isEmpty && mod.lib.moreLinkLibs.isEmpty && mod.pkg.externLibs.isEmpty &&
+      mod.linkArgs.isEmpty && mod.weakLinkArgs.isEmpty && mod.weakLeancArgs.isEmpty &&
+      mod.pkg.moreLeancArgs.isEmpty && mod.lib.config.moreLeancArgs.isEmpty do return none
+  let root ← getLeanSysroot
+  let worker := match ← IO.getEnv "LEAN_SINTER_WORKER" with
+    | some path => FilePath.mk path
+    | none => root / "providers" / "bin" / "sinterc"
+  if worker.isAbsolute && (← worker.pathExists) then return some worker
+  return none
+
+-- Precompiled modules use the C declarations as the plugin ABI manifest.
+private def Module.deferC (mod : Module) : FetchM Bool := do
+  if mod.shouldPrecompile || mod.shouldPrecompileImports then return false
+  return (← mod.sinterWorker?).isSome
 
 /--
 Recursively build a module's dependencies, including:
@@ -736,6 +753,7 @@ def Module.recFetchPreSetup (mod : Module) : FetchM (Job ModulePreSetup) := ensu
     addPureTrace mod.name "Module.name"
     addPureTrace mod.pkg.id? "Package.id?"
     addPureTrace mod.leanArgs "Module.leanArgs"
+    if ← mod.deferC then addPureTrace "defer C emission"
     return {
       trace := ← getTrace
       srcFile := input.path
@@ -935,7 +953,7 @@ instance : ResolveOutputs ModuleOutputs := ⟨resolveModuleOutputs⟩
 
 /-- Save module build artifacts to the local Lake cache. -/
 def Module.cacheOutputArtifacts
-  (mod : Module)  (isModule : Bool) (useLocalFile : Bool) (postponesCompile : Bool)
+  (mod : Module) (isModule useLocalFile postponesCompile deferC : Bool)
 : JobM ModuleOutputArtifacts := do
   return {
     isModule
@@ -945,7 +963,7 @@ def Module.cacheOutputArtifacts
     irSig? := ← cacheIf? (isModule && !postponesCompile) mod.irSigFile "ir.sig"
     ir? := ← cacheIf? (isModule && !postponesCompile) mod.irFile "ir"
     ilean := ← cache mod.ileanFile "ilean"
-    c? := ← cacheIf? (!(isModule && postponesCompile)) mod.cFile "c"
+    c? := ← cacheIf? (!deferC && !(isModule && postponesCompile)) mod.cFile "c"
     bc? := ← cacheIf? (Lean.Internal.hasLLVMBackend ()) mod.bcFile "bc"
     ltar? := ← cacheIf? (← mod.ltarFile.pathExists) mod.ltarFile "ltar"
   }
@@ -981,8 +999,8 @@ def Module.restoreAllArtifacts (mod : Module) (cached : ModuleOutputArtifacts) :
 where
   @[inline] restoreSome file art? := art?.mapM (restoreArtifact file ·)
 
-public def Module.checkArtifactsExist
-  (self : Module) (isModule : Bool) (skipIR := isModule && self.postponeCompile)
+private def Module.checkArtifactsExistCore
+  (self : Module) (isModule skipIR deferC : Bool)
 : BaseIO Bool := do
   unless (← self.oleanFile.pathExists) do return false
   unless (← self.ileanFile.pathExists) do return false
@@ -993,11 +1011,16 @@ public def Module.checkArtifactsExist
     unless (← self.oleanPrivateFile.pathExists) do return false
   -- When code generation is postponed, `irArts` produces the IR and `.c` on its own schedule.
   unless skipIR do
-    unless (← self.cFile.pathExists) do return false
+    unless deferC do
+      unless (← self.cFile.pathExists) do return false
     if isModule then
       unless (← self.irSigFile.pathExists) do return false
       unless (← self.irFile.pathExists) do return false
   return true
+
+public def Module.checkArtifactsExist
+  (self : Module) (isModule : Bool) (skipIR := isModule && self.postponeCompile)
+: BaseIO Bool := self.checkArtifactsExistCore isModule skipIR false
 
 public protected def Module.checkExists
   (self : Module) (isModule : Bool) (skipIR := isModule && self.postponeCompile)
@@ -1007,8 +1030,8 @@ public protected def Module.checkExists
 @[deprecated Module.checkExists +typeChanged (since := "2025-03-04")]
 public instance : CheckExists Module := ⟨Module.checkExists (isModule := false)⟩
 
-public protected def Module.getMTime
-  (self : Module) (isModule : Bool) (skipIR := isModule && self.postponeCompile)
+private def Module.getMTimeCore
+  (self : Module) (isModule skipIR deferC : Bool)
 : IO MTime := do
   try
     let mut mtime :=
@@ -1022,7 +1045,7 @@ public protected def Module.getMTime
       |> max (← getMTime self.oleanPrivateFile)
     -- When code generation is postponed, `irArts` produces the IR and `.c` on its own schedule.
     unless skipIR do
-      mtime := max mtime (← getMTime self.cFile)
+      unless deferC do mtime := max mtime (← getMTime self.cFile)
       if isModule then
         mtime := mtime
         |> max (← getMTime self.irSigFile)
@@ -1032,6 +1055,10 @@ public protected def Module.getMTime
     try getMTime self.ltarFile catch
     | .noFileOrDirectory .. => throw e
     | e => throw e
+
+public protected def Module.getMTime
+  (self : Module) (isModule : Bool) (skipIR := isModule && self.postponeCompile)
+: IO MTime := self.getMTimeCore isModule skipIR false
 
 @[deprecated Module.getMTime +typeChanged (since := "2025-03-04")]
 public instance : GetMTime Module := ⟨Module.getMTime (isModule := false)⟩
@@ -1048,7 +1075,7 @@ def ModuleOutputArtifacts.setMTime (self : ModuleOutputArtifacts) (mtime : MTime
     bc? := self.bc?.map ({· with mtime})
   }
 
-def Module.mkArtifacts (mod : Module) (srcFile : FilePath) (isModule : Bool) : ModuleArtifacts where
+def Module.mkArtifacts (mod : Module) (srcFile : FilePath) (isModule deferC : Bool) : ModuleArtifacts where
   lean? := srcFile
   olean? := mod.oleanFile
   oleanServer? := if isModule then some mod.oleanServerFile else none
@@ -1056,7 +1083,7 @@ def Module.mkArtifacts (mod : Module) (srcFile : FilePath) (isModule : Bool) : M
   ilean? := mod.ileanFile
   irSig? := if isModule then some mod.irSigFile else none
   ir? := if isModule then some mod.irFile else none
-  c? := mod.cFile
+  c? := if deferC then none else some mod.cFile
   bc? := if Lean.Internal.hasLLVMBackend () then some mod.bcFile else none
 
 def Module.computeIRArtifacts
@@ -1074,7 +1101,7 @@ where
     computeArtifact file ext (text := false)
 
 def Module.computeArtifacts
-  (mod : Module) (isModule : Bool) (skipIR : Bool)
+  (mod : Module) (isModule skipIR deferC : Bool)
 : FetchM ModuleOutputArtifacts :=
   return {
     isModule
@@ -1084,7 +1111,7 @@ def Module.computeArtifacts
     ilean := ← compute mod.ileanFile "ilean"
     irSig? := ← computeIf (isModule && !skipIR) mod.irSigFile "ir.sig"
     ir? := ← computeIf (isModule && !skipIR) mod.irFile "ir"
-    c? := ← computeIf (!(isModule && skipIR)) mod.cFile "c"
+    c? := ← computeIf (!deferC && !(isModule && skipIR)) mod.cFile "c"
     bc? := ← computeIf (Lean.Internal.hasLLVMBackend ()) mod.bcFile "bc"
     ltar? :=  ← computeIf (← mod.ltarFile.pathExists) mod.ltarFile "ltar"
   }
@@ -1101,7 +1128,7 @@ def Module.packLtar
   (self : Module) (arts : ModuleOutputArtifacts)
 : JobM Artifact := do
   let arts ← id do
-    if (← self.checkArtifactsExist arts.isModule arts.c?.isNone) then
+    if (← self.checkArtifactsExistCore arts.isModule (arts.isModule && arts.ir?.isNone) arts.c?.isNone) then
       return arts
     else self.restoreAllArtifacts arts
   let args ← id do
@@ -1175,12 +1202,12 @@ public def Module.ltarFacetConfig : ModuleFacetConfig ltarFacet :=
   mkFacetJobConfig recBuildLtar
 
 def Module.buildLean
-  (mod : Module) (presetup : ModulePreSetup)
+  (mod : Module) (presetup : ModulePreSetup) (deferC : Bool)
 : JobM ModuleOutputArtifacts := do buildAction (← getTrace) mod.traceFile do
   let args := mod.weakLeanArgs ++ mod.leanArgs
   let relSrcFile := relPathFrom mod.pkg.dir presetup.srcFile
   let setup ← mkModuleSetup mod presetup
-  let arts := mod.mkArtifacts presetup.srcFile presetup.isModule
+  let arts := mod.mkArtifacts presetup.srcFile presetup.isModule deferC
   mod.clearOutputArtifacts
   compileLeanModule presetup.srcFile relSrcFile setup mod.setupFile arts args
     (← getLeanPath) (← getLean)
@@ -1188,7 +1215,7 @@ def Module.buildLean
     error s!"module source file:\
       \n   {presetup.srcFile}\
       \nchanged since build began; rerun the build"
-  mod.computeArtifacts setup.isModule presetup.postponeCompile
+  mod.computeArtifacts setup.isModule presetup.postponeCompile deferC
 
 def  adjustMTime (arts : ModuleOutputArtifacts) (traceFile : FilePath) : JobM ModuleOutputArtifacts := do
   match (← getMTime traceFile |>.toBaseIO) with
@@ -1206,7 +1233,7 @@ inductive ModuleFetchState
 /--
 Recursively build a Lean module.
 Fetch its dependencies and then elaborate the Lean source file, producing
-all possible artifacts (e.g., `.olean`, `.ilean`, `.c`, `.bc`).
+the elaboration artifacts and any eager code generation outputs.
 -/
 def Module.recBuildElabArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) := do
   /-
@@ -1218,11 +1245,11 @@ def Module.recBuildElabArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) 
   let presetupJob ← mod.presetup.fetch
   presetupJob.mapM fun presetup => do
     setTrace presetup.trace
-    let arts ← fetchCore presetup
+    let arts ← fetchCore presetup (← mod.deferC)
     let arts ← adjustMTime arts mod.traceFile
     return arts
 where
-  fetchFromCache? presetup savedTrace restoreAll : JobM ModuleFetchState := do
+  fetchFromCache? presetup savedTrace restoreAll deferC : JobM ModuleFetchState := do
     let inputHash := (← getTrace).hash
     let some ltarOrArts ← getArtifacts? inputHash savedTrace mod.pkg
       | return .incomplete savedTrace none
@@ -1240,7 +1267,7 @@ where
         -- end up in the build directory and, if writable, the cache
         let arts ← mod.restoreAllArtifacts {arts with ltar? := some ltar}
         if (← mod.pkg.isArtifactCacheWritable) then
-          let arts ← mod.cacheOutputArtifacts presetup.isModule restoreAll presetup.postponeCompile
+          let arts ← mod.cacheOutputArtifacts presetup.isModule restoreAll presetup.postponeCompile deferC
           -- Note: Cache service metadata is not preserved on an output update because it would
           -- result in downloading module outputs that are not available on the remote.
           (← getLakeCache).writeOutputs mod.pkg.cacheScope inputHash arts.descrs (overwrite := true)
@@ -1265,20 +1292,21 @@ where
           let ltar ← computeArtifact mod.ltarFile "ltar"
           return .complete {arts with ltar? := some ltar}
       return .complete arts
-  fetchCore (presetup : ModulePreSetup) : JobM ModuleOutputArtifacts := do
+  fetchCore (presetup : ModulePreSetup) (deferC : Bool) : JobM ModuleOutputArtifacts := do
     let depTrace ← getTrace
-    have : GetMTime Module := ⟨(·.getMTime presetup.isModule presetup.postponeCompile)⟩
-    have : CheckExists Module := ⟨(·.checkExists presetup.isModule presetup.postponeCompile)⟩
+    have : GetMTime Module := ⟨(·.getMTimeCore presetup.isModule presetup.postponeCompile deferC)⟩
+    have : CheckExists Module := ⟨fun m =>
+      m.ltarFile.pathExists <||> m.checkArtifactsExistCore presetup.isModule presetup.postponeCompile deferC⟩
     let savedTrace ← readTraceFile mod.traceFile
     if (← mod.pkg.isArtifactCacheWritable) then
       let restore ← mod.pkg.restoreAllArtifacts
-      match (← fetchFromCache? presetup savedTrace restore) with
+      match (← fetchFromCache? presetup savedTrace restore deferC) with
       | .complete arts =>
         return arts
       | .incomplete savedTrace ltar? =>
         let status ← savedTrace.replayIfUpToDate' (oldTrace := presetup.srcMTime) mod depTrace
         if status.isUpToDate then
-          unless (← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile) do
+          unless (← mod.checkArtifactsExistCore presetup.isModule presetup.postponeCompile deferC) do
             -- Restoring from the archive stamps the trace with the current input
             -- hash, so only do it on a verified hash match. An mtime-only match
             -- leaves the hash unconfirmed, so rebuild instead.
@@ -1286,41 +1314,41 @@ where
               mod.clearOutputHashesCore
               mod.unpackLtar mod.ltarFile depTrace.hash
             else
-              discard <| mod.buildLean presetup
+              discard <| mod.buildLean presetup deferC
         else
-          discard <| mod.buildLean presetup
+          discard <| mod.buildLean presetup deferC
         if status.isCacheable then
-          let arts ← mod.cacheOutputArtifacts presetup.isModule restore presetup.postponeCompile
+          let arts ← mod.cacheOutputArtifacts presetup.isModule restore presetup.postponeCompile deferC
           let arts := {arts with ltar? := arts.ltar? <|> ltar?}
           (← getLakeCache).writeOutputs mod.pkg.cacheScope depTrace.hash arts.descrs
           return arts
         else
-          let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
+          let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile deferC
           return {arts with ltar? := arts.ltar? <|> ltar?}
     else
       let status ← savedTrace.replayIfUpToDate' (oldTrace := presetup.srcMTime) mod depTrace
       if status.isUpToDate then
-        unless (← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile) do
+        unless (← mod.checkArtifactsExistCore presetup.isModule presetup.postponeCompile deferC) do
           -- As above: restore on a hash match and rebuild on a mtime match.
           if status == .hashUpToDate then
             mod.clearOutputHashesCore
             mod.unpackLtar mod.ltarFile depTrace.hash
           else
-            discard <| mod.buildLean presetup
-        mod.computeArtifacts presetup.isModule presetup.postponeCompile
+            discard <| mod.buildLean presetup deferC
+        mod.computeArtifacts presetup.isModule presetup.postponeCompile deferC
       else
         if (← mod.pkg.isArtifactCacheReadable) then
-          match (← fetchFromCache? presetup savedTrace true) with
+          match (← fetchFromCache? presetup savedTrace true deferC) with
           | .complete arts =>
               return arts
           | .incomplete savedTrace ltar? =>
             if (← savedTrace.replayIfUpToDate (oldTrace := presetup.srcMTime) mod depTrace) then
-              let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
+              let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile deferC
               return {arts with ltar? := arts.ltar? <|> ltar?}
             else
-              mod.buildLean presetup
+              mod.buildLean presetup deferC
         else
-          mod.buildLean presetup
+          mod.buildLean presetup deferC
 
 /-- The `ModuleFacetConfig` for the builtin `elabArtsFacet`. -/
 public def Module.elabArtsFacetConfig : ModuleFacetConfig elabArtsFacet :=
@@ -1383,7 +1411,7 @@ def Module.recBuildIRArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) :=
     let presetup ← (← mod.presetup.fetch).await
     -- Use the same trace as `elabArts` to maintain compatibility
     setTrace presetup.trace
-    unless elabArts.c?.isNone do
+    unless elabArts.isModule && elabArts.ir?.isNone do
       let elabArts ← trackOutputsIfEnabled elabArts
       return elabArts
     let depTrace := BuildTrace.nil s!"{mod.name} (leanir)"
@@ -1448,12 +1476,26 @@ public def Module.irSigFacetConfig : ModuleFacetConfig irSigFacet :=
 public def Module.irFacetConfig : ModuleFacetConfig irFacet :=
   mkFacetJobConfig <| fetchIRArtCore "ir" (·.ir?) noIRError
 
+-- A late native request must not overwrite any files being read by importers.
+-- Re-elaborate with only -c, using the same setup and a separate build trace.
+private def Module.emitC (mod : Module) : JobM Artifact := do
+  let presetup ← (← mod.presetup.fetch).await
+  setTrace presetup.trace
+  addPureTrace "emit C"
+  buildArtifactUnlessUpToDate mod.cFile (ext := "c") (restore := true) do
+    let setup ← mkModuleSetup mod presetup
+    let src := presetup.srcFile
+    let args := mod.weakLeanArgs ++ mod.leanArgs
+    compileLeanModule src (relPathFrom mod.pkg.dir src) setup mod.irSetupFile
+      {c? := mod.cFile} args (← getLeanPath) (← getLean)
+    unless presetup.srcMTime == (← getMTime src) do
+      error s!"module source file {src} changed since build began; rerun the build"
+
 /-- The `ModuleFacetConfig` for the builtin `cFacet`. -/
 public def Module.cFacetConfig : ModuleFacetConfig cFacet :=
-  mkFacetJobConfig fun mod => do
-    (← mod.irArts.fetch).mapM (sync := true) fun arts => do
-      let some art := arts.c?
-        | error noCError
+  mkFacetJobConfig fun mod => withRegisterJob s!"{mod.name}:c" do
+    (← mod.irArts.fetch).mapM fun arts => do
+      let art ← arts.c?.getDM mod.emitC
       /-
       Avoid recompiling unchanged C files.
       C files are assumed to only incorporate their own content
@@ -1602,24 +1644,11 @@ public def Module.linkInfoExportFacetConfig : ModuleFacetConfig linkInfoExportFa
 public def Module.linkInfoNoExportFacetConfig : ModuleFacetConfig linkInfoNoExportFacet :=
   mkFacetJobConfig (buildable := false) <| recComputeModuleLinkInfo (shouldExport := false)
 
-private def Module.sinterWorker? (mod : Module) : FetchM (Option FilePath) := do
-  unless Platform.isLinux && Platform.target.startsWith "x86_64" &&
-      (← IO.getEnv "LAKE_SINTER_BACKEND") != some "off" do return none
-  let #[facet] := mod.nativeFacets true | return none
-  unless facet.name == Module.oExportFacet && mod.backend != .llvm &&
-      mod.lib.moreLinkObjs.isEmpty && mod.lib.moreLinkLibs.isEmpty && mod.pkg.externLibs.isEmpty &&
-      mod.linkArgs.isEmpty && mod.weakLinkArgs.isEmpty && mod.weakLeancArgs.isEmpty &&
-      mod.pkg.moreLeancArgs.isEmpty && mod.lib.config.moreLeancArgs.isEmpty do return none
-  let root ← getLeanSysroot
-  let worker := match ← IO.getEnv "LEAN_SINTER_WORKER" with
-    | some path => FilePath.mk path
-    | none => root / "providers" / "bin" / "sinterc"
-  if worker.isAbsolute && (← worker.pathExists) then return some worker
-  return none
-
 private def Module.trySinterDynlib (mod : Module) (worker : FilePath)
     (arts : ModuleOutputArtifacts) (deps : Array Dynlib) : JobM (Option Dynlib) := do
-  let some abi := arts.c? | return none
+  let abi ← match arts.c? with
+    | some art => pure art
+    | none => computeArtifact (← (← mod.c.fetch).await) "c"
   let inputs ← if arts.isModule then do
       let some sig := arts.irSig? | return none
       let some ir := arts.ir? | return none
