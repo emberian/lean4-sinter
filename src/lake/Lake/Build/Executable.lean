@@ -39,12 +39,12 @@ private def sinterWorker? : FetchM (Option FilePath) := do
   return none
 
 private def runSinter (worker libDir : FilePath) (inputs : Array FilePath)
-    (output : FilePath) : IO Unit := do
+    (output : FilePath) (ffiArgs : Array String) : IO Unit := do
   let threads := (← IO.getEnv "LEAN_NUM_THREADS").bind String.toNat?
   let jobs := max 1 (threads.getD (System.Platform.Internal.getHardwareConcurrency ()).toNat)
   let compile := fun (manifest : FilePath) => do
     let args := #["compile-olean", "--lib-list", manifest.toString] ++ inputs.map toString ++
-      #["--allow-partial", "--jobs", toString jobs, "--exe", "-o", output.toString]
+      #["--allow-partial", "--jobs", toString jobs, "--exe", "-o", output.toString] ++ ffiArgs
     let catalog := libDir / "sinter-catalog.bin"
     let args := if ← catalog.pathExists then args ++ #["--catalog", catalog.toString] else args
     let result ← IO.Process.output {cmd := worker.toString, args}
@@ -64,8 +64,45 @@ private def runSinter (worker libDir : FilePath) (inputs : Array FilePath)
       handle.flush
       compile path
 
+private def sharedObject (path : FilePath) : Bool :=
+  path.fileName.any fun name => name.endsWith ".so" || name.contains ".so."
+
+/-- Only forward link options with an exact representation in the ELF writer.
+Fetch prebuilt shared objects directly. Lake's shared facet would relink a
+static archive using the C toolchain. -/
+private def LeanExe.sinterLinkArgs (self : LeanExe) (libs : Array FilePath) :
+    JobM (Option (Array String)) := do
+  let flags := self.weakLinkArgs ++ self.linkArgs
+  unless System.Platform.isLinux && System.Platform.target.startsWith "x86_64" do
+    return if flags.isEmpty && libs.isEmpty then some #[] else none
+  let mut dirs := #[]
+  let mut paths := libs
+  let mut args := #["--allow-ffi"]
+  for flag in flags do
+    if flag.startsWith "-L" && flag.utf8ByteSize > 2 then
+      dirs := dirs.push (FilePath.mk (flag.drop 2).copy)
+  for flag in flags do
+    if flag.startsWith "-L" && flag.utf8ByteSize > 2 then continue
+    if flag.startsWith "-l" && flag.utf8ByteSize > 2 then
+      let name := (flag.drop 2).copy
+      unless name.all (fun c => c.isAlphanum || c == '_' || c == '-') do return none
+      let some file ← (dirs.map (· / s!"lib{name}.so")).findM? (·.pathExists)
+        | args := args ++ #["--link-lib", name]; continue
+      paths := paths.push file
+    else if !flag.startsWith "-" && sharedObject flag then
+      paths := paths.push flag
+    else return none
+  for path in paths do
+    unless sharedObject path && (← path.pathExists) do return none
+    let file ← IO.FS.realPath path
+    addTrace (← fetchFileTrace file)
+    args := args ++ #["--link-lib",file.toString]
+  return some args
+
 private def LeanExe.trySinter (self : LeanExe) (worker : FilePath)
-    (inputs : Array FilePath) : JobM (Option FilePath) := do
+    (inputs libs : Array FilePath) : JobM (Option FilePath) := do
+  let some ffiArgs ← self.sinterLinkArgs libs | return none
+  addPureTrace ffiArgs "Sinter shared libraries"
   addLeanTrace
   addPlatformTrace
   addPureTrace "sinterc compile-olean --allow-partial --exe"
@@ -87,7 +124,7 @@ private def LeanExe.trySinter (self : LeanExe) (worker : FilePath)
   IO.FS.withTempDir fun dir => do
     let tmp := dir / self.fileName
     let libDir ← getLeanLibDir
-    if let .error e ← (runSinter worker libDir inputs tmp).toBaseIO then
+    if let .error e ← (runSinter worker libDir inputs tmp ffiArgs).toBaseIO then
       logVerbose s!"{self.name}: {e}, falling back to leanc"
       return none
     let art ← buildArtifactUnlessUpToDate self.file (ext := FilePath.exeExtension)
@@ -102,19 +139,30 @@ private def LeanExe.trySinter (self : LeanExe) (worker : FilePath)
 def LeanExe.recBuildExe (self : LeanExe) : FetchM (Job FilePath) :=
   withRegisterJob s!"{self.name}:exe" <| withCurrPackage self.pkg do
   let root := self.root
-  if self.supportInterpreter || !root.lib.moreLinkObjs.isEmpty || !root.lib.moreLinkLibs.isEmpty ||
-      !self.linkArgs.isEmpty || !self.weakLinkArgs.isEmpty then
+  if self.supportInterpreter || !root.lib.moreLinkObjs.isEmpty || !self.moreLinkObjs.isEmpty then
     return ← self.buildWithLeanc
   let some worker ← sinterWorker? | return ← self.buildWithLeanc
   -- Fetching link info schedules the entire native build. Defer it until refusal.
   let rootJob ← root.olean.fetch
   let imports ← (← root.transImports.fetch).await
-  if imports.any (fun mod => !mod.lib.moreLinkObjs.isEmpty || !mod.lib.moreLinkLibs.isEmpty) then
-    return ← self.buildWithLeanc
+  if imports.any (fun mod => !mod.lib.moreLinkObjs.isEmpty) then return ← self.buildWithLeanc
+  let libs := (imports.push root).foldl (·.insert ·.lib) OrdHashSet.empty |>.toArray
+  let mut shared := #[]
+  for lib in libs do
+    for link in lib.moreLinkLibs do
+      shared := shared.push (← link.fetchIn lib.pkg)
+  let mut external := #[]
+  for pkg in (← (← root.pkg.transDeps.fetch).await).push root.pkg do
+    for lib in pkg.externLibs do
+      external := external.push (← lib.static.fetch)
+  let sharedJob := Job.collectArray shared "Sinter shared libraries"
+  let externalJob := Job.collectArray external "Sinter external libraries"
   let jobs ← imports.mapM fun mod => mod.olean.fetch
   -- The last input determines the entry point.
+  sharedJob.bindM (sync := true) fun dynlibs =>
+  externalJob.bindM (sync := true) fun externs =>
   (Job.collectArray (jobs.push rootJob) "oleans").bindM fun inputs => do
-    if let some file ← self.trySinter worker inputs then
+    if let some file ← self.trySinter worker inputs (dynlibs.map (·.path) ++ externs) then
       return .ofTask <| .pure <| .ok file {trace := ← getTrace}
     newTrace
     self.buildWithLeanc
