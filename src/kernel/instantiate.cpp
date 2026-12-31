@@ -241,6 +241,9 @@ expr instantiate_value_lparams(constant_info const & info, levels const & ls) {
         lean_internal_panic("#universes mismatch at instantiateValueLevelParams");
     if (!info.has_value())
         lean_internal_panic("definition/theorem expected at instantiateValueLevelParams");
+    // A theorem signature may be visible before its body has passed replay.
+    if (info.is_theorem())
+        wait_for_replay_proof(info);
     if (is_nil(ls) || !has_param_univ(info.get_value()))
         return info.get_value();
     return instantiate_lparams(info.get_value(), info.get_lparams(), ls);

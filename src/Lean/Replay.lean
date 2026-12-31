@@ -6,6 +6,7 @@ Authors: Kim Morrison
 module
 
 prelude
+import Init.System.Platform
 import Lean.CoreM
 public import Lean.AddDecl
 import Lean.Util.FoldConsts
@@ -30,12 +31,40 @@ namespace Lean.Kernel.Environment
 
 namespace Replay
 
+-- A successful header alone must never escape replay. The body receives the
+-- predecessor, even if other declarations have already used this signature.
+@[extern "lean_replay_add_header"]
+private opaque addHeader (env : @& Kernel.Environment) (d : @& Declaration) :
+  BaseIO (Except Kernel.Exception (Kernel.Environment × Declaration))
+
+abbrev BodyTask := Task (Except Kernel.Exception Unit)
+
+-- Only theorem values can be delta-reduced. The registry is keyed by the
+-- fresh declaration returned by addHeader, never by a possibly shadowed name.
+@[extern "lean_replay_watch"]
+private opaque watch (d : @& Declaration) (task : @& BodyTask) : BaseIO Unit
+
+@[extern "lean_replay_retire"]
+private opaque retire (d : @& Declaration) : BaseIO Unit
+
+@[extern "lean_replay_check_body"]
+private opaque checkBody (env : @& Kernel.Environment) (d : @& Declaration) :
+  BaseIO (Except Kernel.Exception Unit)
+
+structure Body where
+  names : List Name
+  decl : Declaration
+  result : BodyTask
+
 structure Context where
   newConstants : Std.HashMap Name ConstantInfo
+  maxJobs : Nat
+  enclosing : List Name := []
 
 structure State where
   env : Kernel.Environment
-  remaining : NameSet := {}
+  remaining : Std.HashSet Name := {}
+  jobs : Array Body := #[]
   pending : NameSet := {}
   postponedConstructors : NameSet := {}
   postponedRecursors : NameSet := {}
@@ -44,8 +73,7 @@ abbrev M := ReaderT Context <| StateRefT State IO
 
 /-- Check if a `Name` still needs processing. If so, move it from `remaining` to `pending`. -/
 def isTodo (name : Name) : M Bool := do
-  let r := (← get).remaining
-  if r.contains name then
+  if (← get).remaining.contains name then
     modify fun s => { s with remaining := s.remaining.erase name, pending := s.pending.insert name }
     return true
   else
@@ -60,6 +88,52 @@ def addDecl (d : Declaration) : M Unit := do
   match (← get).env.addDeclCore 0 0 d (cancelTk? := none) with
   | .ok env => modify fun s => { s with env := env }
   | .error ex => throwKernelException ex
+
+private def replayError (name : Name) (ex : IO.Error) : IO.Error :=
+  .userError s!"while replaying declaration '{name}':\n{ex}"
+
+/-- Always join every reader of the imported regions. Earlier body errors take
+precedence over later failures in the traversal, independent of completion order. -/
+def finishBodies : M Unit := do
+  let mut first := none
+  for job in (← get).jobs do
+    if let .error ex ← IO.wait job.result then
+      if first.isNone then first := some (job.names, ex)
+  -- Keep even failed proofs fenced until the last speculative reader stops.
+  for job in (← get).jobs do retire job.decl
+  if let some (names, ex) := first then
+    let err := IO.userError (← ex.toMessageData {} |>.toString)
+    throw (names.foldl (fun e n => replayError n e) err)
+
+/-- Retire successful jobs without waiting behind a single expensive proof. -/
+def makeRoom : M Unit := do
+  let jobs := (← get).jobs
+  if jobs.size < (← read).maxJobs then return
+  let tasks := jobs.toList.map (·.result)
+  if h : tasks.length > 0 then discard <| IO.waitAny tasks h
+  let mut keep := #[]
+  for job in jobs do
+    if ← IO.hasFinished job.result then
+      -- Leave the original queue intact on error. The finalizer reports the first failure.
+      if let .error ex ← IO.wait job.result then throwKernelException ex
+      retire job.decl
+    else
+      keep := keep.push job
+  modify fun s => { s with jobs := keep }
+
+def addWithBody (name : Name) (d : Declaration) : M Unit := do
+  if (← read).maxJobs == 0 then return ← addDecl d
+  makeRoom
+  let preEnv := (← get).env
+  match ← addHeader preEnv d with
+  | .error ex => throwKernelException ex
+  | .ok (env, decl) =>
+    -- The runtime marks the closure (including preEnv, d and both expressions)
+    -- multi-threaded before publication to the ordinary Lean task pool.
+    let result ← BaseIO.asTask (checkBody preEnv decl)
+    watch decl result
+    let names := name :: (← read).enclosing
+    modify fun s => { s with env, jobs := s.jobs.push { names, decl, result } }
 
 mutual
 /--
@@ -94,11 +168,11 @@ partial def replayConstant (name : Name) : M Unit := do
               info.all == info'.all
             then
               return
-          addDecl (Declaration.thmDecl    info)
+          addWithBody name (.thmDecl info)
         | .axiomInfo  info =>
           addDecl (Declaration.axiomDecl  info)
         | .opaqueInfo info =>
-          addDecl (Declaration.opaqueDecl info)
+          addWithBody name (.opaqueDecl info)
         | .inductInfo info =>
           let lparams := info.levelParams
           let nparams := info.numParams
@@ -110,10 +184,11 @@ partial def replayConstant (name : Name) : M Unit := do
             pure (ci, ← ci.inductiveVal!.ctors.mapM fun n => do
               pure ((← read).newConstants[n]!))
           -- Make sure we are really finished with the other types and the constructors.
-          for (ci, ctors) in ctorInfo do
-            replayConstants ci.getUsedConstantsAsSet
-            for ctor in ctors do
-              replayConstants ctor.getUsedConstantsAsSet
+          withReader (fun ctx => { ctx with enclosing := name :: ctx.enclosing }) do
+            for (ci, ctors) in ctorInfo do
+              replayConstants ci.getUsedConstantsAsSet
+              for ctor in ctors do
+                replayConstants ctor.getUsedConstantsAsSet
           let types : List InductiveType := ctorInfo.map fun ⟨ci, ctors⟩ =>
             { name := ci.name
               type := ci.type
@@ -130,11 +205,12 @@ partial def replayConstant (name : Name) : M Unit := do
         | .quotInfo _ =>
           -- `Quot.lift` and `Quot.ind` have types that reference `Eq`,
           -- so we need to ensure `Eq` is replayed before adding the quotient declaration.
-          replayConstant `Eq
+          withReader (fun ctx => { ctx with enclosing := name :: ctx.enclosing }) do
+            replayConstant `Eq
           addDecl (Declaration.quotDecl)
         modify fun s => { s with pending := s.pending.erase name }
       catch ex =>
-        throw <| .userError s!"while replaying declaration '{name}':\n{ex}"
+        throw (replayError name ex)
 
 /-- Replay a set of constants one at a time. -/
 partial def replayConstants (names : NameSet) : M Unit := do
@@ -174,24 +250,33 @@ open Replay
 Throws a `IO.userError` if the kernel rejects a constant,
 or if there are malformed recursors or constructors for inductive types.
 -/
-public def replay (newConstants : Std.HashMap Name ConstantInfo) (env : Kernel.Environment) :
+public def replay (newConstants : @& Std.HashMap Name ConstantInfo) (env : Kernel.Environment) :
     IO Kernel.Environment := do
-  let mut remaining : NameSet := ∅
-  for (n, ci) in newConstants.toList do
+  let threads := ((← IO.getEnv "LEAN_NUM_THREADS").bind String.toNat?).getD
+    (System.Platform.Internal.getHardwareConcurrency ()).toNat
+  -- Diagnostics count unfolds in a shared checker across header and body.
+  let maxJobs := if threads ≤ 1 || env.isDiagnosticsEnabled then 0 else max 256 (16 * threads)
+  let mut remaining := Std.HashSet.emptyWithCapacity newConstants.size
+  for (n, ci) in newConstants do
     -- We skip unsafe constants, and also partial constants.
     -- Later we may want to handle partial constants.
     if !ci.isUnsafe && !ci.isPartial then
       remaining := remaining.insert n
+  -- Keep the original NameSet order while using hash lookups on dependency edges.
+  let order := remaining.toArray.qsort Name.quickLt
   let (_, s) ← StateRefT'.run (s := { env, remaining }) do
-    ReaderT.run (r := { newConstants }) do
-      -- The kernel unfolds string literals to `String.ofList [Char.ofNat n, ...]`
-      -- (see `string_lit_to_constructor`), so these constants are needed to check any declaration
-      -- that reduces a string literal, but `getUsedConstants` does not report them.
-      -- Replay them (if present) before anything else.
-      replayConstant ``String.ofList
-      replayConstant ``Char.ofNat
-      for n in remaining do
-        replayConstant n
+    ReaderT.run (r := { newConstants, maxJobs }) do
+      try
+        -- The kernel unfolds string literals to `String.ofList [Char.ofNat n, ...]`
+        -- (see `string_lit_to_constructor`), so these constants are needed to check any declaration
+        -- that reduces a string literal, but `getUsedConstants` does not report them.
+        -- Replay them (if present) before anything else.
+        replayConstant ``String.ofList
+        replayConstant ``Char.ofNat
+        for n in order do
+          replayConstant n
+      finally
+        finishBodies
       checkPostponedConstructors
       checkPostponedRecursors
   return s.env
@@ -199,6 +284,6 @@ public def replay (newConstants : Std.HashMap Name ConstantInfo) (env : Kernel.E
 end Kernel.Environment
 
 @[deprecated Kernel.Environment.replay +typeChanged (since := "2026-07-14")]
-public def Environment.replay (newConstants : Std.HashMap Name ConstantInfo) (env : Environment) :
+public def Environment.replay (newConstants : @& Std.HashMap Name ConstantInfo) (env : Environment) :
     IO Environment := do
   return .ofKernelEnv (← env.toKernelEnv.replay newConstants)

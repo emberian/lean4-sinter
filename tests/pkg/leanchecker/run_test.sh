@@ -40,3 +40,24 @@ for f in LeanCheckerTests/*.lean; do
         fi
     fi
 done
+
+# Use the same serialized input in both modes. A crash is not a rejection.
+run lean --run ForgeReplay.lean "$TMP_DIR"
+(
+    export LEAN_PATH="$TMP_DIR"
+    for threads in 1 8; do
+        export LEAN_NUM_THREADS=$threads
+        leanchecker --fresh GoodBodies || exit 1
+        for mod in SelfProof ProofCycle UnfoldCycle NonProp WrongProof BadLevel BadOpaque SelfOpaque TwoErrors; do
+            log="$TMP_DIR/$mod.$threads"
+            status=0
+            leanchecker --fresh "$mod" > "$log" 2>&1 || status=$?
+            test "$status" = 1 || exit 1
+            grep -q "while replaying declaration '" "$log" || exit 1
+            if [[ $threads != 1 ]]; then
+                diff -u "$TMP_DIR/$mod.1" "$log" || exit 1
+            fi
+        done
+        grep -q "declaration 'earlier'" "$TMP_DIR/TwoErrors.$threads" || exit 1
+    done
+) || fail "replay body checks failed"

@@ -96,12 +96,18 @@ public:
     /** \brief Extends the current environment with the given declaration */
     environment add(declaration const & d, bool check = true) const;
 
+    // Replay only. The extended environment is provisional until check_replay_body
+    // has succeeded on this same predecessor and declaration.
+    environment add_replay_header(declaration const & d) const;
+    void check_replay_body(declaration const & d) const;
+
     /** \brief Pointer equality */
     friend bool is_eqp(environment const & e1, environment const & e2) {
         return e1.raw() == e2.raw();
     }
 };
 
+void wait_for_replay_proof(constant_info const & info);
 void check_no_metavar_no_fvar(environment const & env, name const & n, expr const & e);
 void check_no_loose_bvars(environment const & env, expr const & e);
 

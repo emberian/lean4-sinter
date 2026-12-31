@@ -7,6 +7,8 @@ Author: Leonardo de Moura
 #include <utility>
 #include <vector>
 #include <limits>
+#include <mutex>
+#include <unordered_map>
 #include "runtime/sstream.h"
 #include "runtime/thread.h"
 #include "runtime/sharecommon.h"
@@ -194,6 +196,21 @@ environment environment::add_definition(declaration const & d, bool check) const
     }
 }
 
+static void check_theorem_header(environment const & env, theorem_val const & v, expr const & type,
+                                 type_checker & checker) {
+    check_constant_val(env, v.to_constant_val(), checker);
+    if (!checker.is_prop(type))
+        throw theorem_type_is_not_prop(env, v.get_name(), type);
+}
+
+static void check_body(environment const & env, declaration const & d, constant_val const & v,
+                       expr const & val, expr const & type, type_checker & checker) {
+    check_no_metavar_no_fvar(env, v.get_name(), val);
+    expr val_type = checker.check(val, v.get_lparams());
+    if (!checker.is_def_eq(val_type, type))
+        throw definition_type_mismatch_exception(env, d, val_type);
+}
+
 environment environment::add_theorem(declaration const & d, bool check) const {
     scoped_diagnostics diag(*this, check);
     theorem_val const & v = d.to_theorem_val();
@@ -202,13 +219,8 @@ environment environment::add_theorem(declaration const & d, bool check) const {
         sharecommon_persistent_fn share;
         expr val(share(v.get_value().raw()));
         expr type(share(v.get_type().raw()));
-        check_constant_val(*this, v.to_constant_val(), checker);
-        if (!checker.is_prop(type))
-            throw theorem_type_is_not_prop(*this, v.get_name(), type);
-        check_no_metavar_no_fvar(*this, v.get_name(), val);
-        expr val_type = checker.check(val, v.get_lparams());
-        if (!checker.is_def_eq(val_type, type))
-            throw definition_type_mismatch_exception(*this, d, val_type);
+        check_theorem_header(*this, v, type, checker);
+        check_body(*this, d, v.to_constant_val(), val, type, checker);
     }
     return diag.update(add(constant_info(d)));
 }
@@ -219,12 +231,100 @@ environment environment::add_opaque(declaration const & d, bool check) const {
     if (check) {
         type_checker checker(*this, diag.get());
         check_constant_val(*this, v.to_constant_val(), checker);
-        check_no_metavar_no_fvar(*this, v.get_name(), v.get_value());
-        expr val_type = checker.check(v.get_value(), v.get_lparams());
-        if (!checker.is_def_eq(val_type, v.get_type()))
-            throw definition_type_mismatch_exception(*this, d, val_type);
+        check_body(*this, d, v.to_constant_val(), v.get_value(), v.get_type(), checker);
     }
     return diag.update(add(constant_info(d)));
+}
+
+// constant_info(declaration) preserves the wrapper's identity. Readers can only
+// depend on earlier tasks, never themselves. Do not hold this lock while waiting.
+static std::mutex g_proof_mutex;
+static std::unordered_map<object *, object_ref> g_proofs;
+
+extern "C" LEAN_EXPORT object * lean_replay_watch(b_obj_arg decl, b_obj_arg task) {
+    if (obj_tag(decl) == static_cast<unsigned>(declaration_kind::Theorem)) {
+        std::lock_guard<std::mutex> guard(g_proof_mutex);
+        g_proofs.emplace(decl, object_ref(task, true));
+    }
+    return box(0);
+}
+
+extern "C" LEAN_EXPORT object * lean_replay_retire(b_obj_arg decl) {
+    if (obj_tag(decl) == static_cast<unsigned>(declaration_kind::Theorem)) {
+        std::lock_guard<std::mutex> guard(g_proof_mutex);
+        g_proofs.erase(decl);
+    }
+    return box(0);
+}
+
+void wait_for_replay_proof(constant_info const & info) {
+    object_ref task;
+    {
+        std::lock_guard<std::mutex> guard(g_proof_mutex);
+        auto it = g_proofs.find(info.raw());
+        if (it == g_proofs.end()) return;
+        task = it->second;
+    }
+    if (obj_tag(lean_task_get(task.raw())) == 0)
+        throw exception("cannot unfold a rejected proof during replay");
+}
+
+// Theorems can be unfolded by the kernel. Replay fences actual value
+// instantiation while allowing signature lookups to proceed.
+environment environment::add_replay_header(declaration const & d) const {
+    type_checker checker(*this);
+    if (d.is_theorem()) {
+        auto const & v = d.to_theorem_val();
+        check_theorem_header(*this, v, v.get_type(), checker);
+    } else if (d.is_opaque() && !d.is_unsafe()) {
+        check_constant_val(*this, d.to_opaque_val().to_constant_val(), checker);
+    } else {
+        throw kernel_exception(*this, "invalid declaration for parallel replay");
+    }
+    environment result = add(constant_info(d));
+    sinter::on_extension(*this, result);
+    return result;
+}
+
+void environment::check_replay_body(declaration const & d) const {
+    type_checker checker(*this);
+    if (d.is_theorem()) {
+        auto const & v = d.to_theorem_val();
+        // Hash-consed copies and the checker's caches stay local to this worker.
+        sharecommon_persistent_fn share;
+        expr val(share(v.get_value().raw()));
+        expr type(share(v.get_type().raw()));
+        check_body(*this, d, v.to_constant_val(), val, type, checker);
+    } else if (d.is_opaque() && !d.is_unsafe()) {
+        auto const & v = d.to_opaque_val();
+        check_body(*this, d, v.to_constant_val(), v.get_value(), v.get_type(), checker);
+    } else {
+        throw kernel_exception(*this, "invalid declaration for parallel replay");
+    }
+}
+
+extern "C" LEAN_EXPORT object * lean_replay_add_header(b_obj_arg env, b_obj_arg decl) {
+    scope_max_heartbeat s(0);
+    scope_max_rec_depth s2(0);
+    scope_cancel_tk s3(nullptr);
+    return catch_kernel_exceptions<object_ref>([&]() {
+        declaration d(decl, true);
+        // Even concurrent replays of the same input need distinct keys.
+        if (d.is_theorem())
+            d = declaration(mk_cnstr(obj_tag(decl), d.to_theorem_val()));
+        environment result = environment(env, true).add_replay_header(d);
+        return mk_cnstr(0, result, d);
+    });
+}
+
+extern "C" LEAN_EXPORT object * lean_replay_check_body(b_obj_arg env, b_obj_arg decl) {
+    scope_max_heartbeat s(0);
+    scope_max_rec_depth s2(0);
+    scope_cancel_tk s3(nullptr);
+    return catch_kernel_exceptions<object_ref>([&]() {
+        environment(env, true).check_replay_body(declaration(decl, true));
+        return object_ref();
+    });
 }
 
 environment environment::add_mutual(declaration const & d, bool check) const {
