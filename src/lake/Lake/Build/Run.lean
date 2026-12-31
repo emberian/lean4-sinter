@@ -468,39 +468,63 @@ private def Workspace.runBuildCore
 private def shellArg (path : FilePath) : String :=
   "'" ++ path.toString.replace "'" "'\\''" ++ "'"
 
+-- Both services are optional and owned by this build. EOF on stdin also
+-- stops them when Lake is interrupted before the finally block.
+private def withBuildService (cmd : FilePath) (args : Array String)
+    (env : Array (String × Option String)) (act : Bool → IO α) : IO α := do
+  let .ok child ← (IO.Process.spawn {
+    cmd := cmd.toString, args, stdin := .piped, stdout := .piped
+    env := env.push ("LEAN_SINTER_LAKE", "1")
+  }).toBaseIO | return ← act false
+  try
+    let ready ← child.stdout.getLine.toBaseIO
+    act (ready.toOption == some "READY\n")
+  finally
+    discard <| (child.kill (force := false)).toBaseIO
+    discard child.wait
+
 /-- Run a build function in the Workspace's context and await the result. -/
 public def Workspace.runBuild
   (ws : Workspace) (build : FetchM (Job α)) (cfg : BuildConfig := {})
 : IO α := do
   let install := ws.lakeEnv.lean
   let worker := install.sysroot / "providers" / "bin" / "sinterc"
-  if cfg.noBuild || !System.Platform.isLinux || !worker.isAbsolute ||
-      (← IO.getEnv "LEAN_SINTER_WORKER") == some "off" ||
-      (← IO.getEnv "LEAN_SINTER_SOCKET").isSome || !(← worker.pathExists) then
+  let client := install.sysroot / "bin" / "lean-sinter-client"
+  if cfg.noBuild || !Platform.isLinux || !worker.isAbsolute then
     return ← ws.runBuildCore build cfg
+  let daemon ← pure ((← IO.getEnv "LEAN_SINTER_WORKER") != some "off" &&
+    (← IO.getEnv "LEAN_SINTER_SOCKET").isNone) <&&> worker.pathExists
+  let zygote ← pure ((← IO.getEnv "LAKE_SINTER_ZYGOTE") != some "off" &&
+    install.lean == install.sysroot / "bin" / "lean") <&&> client.pathExists
+  unless daemon || zygote do return ← ws.runBuildCore build cfg
   IO.FS.withTempDir fun tmp => do
     let dir ← IO.FS.realPath tmp
     let socket := dir / "sinter.sock"
+    let jobs := dir / "lean.sock"
     if socket.toString.utf8ByteSize >= 108 then return ← ws.runBuildCore build cfg
-    -- Scope the variable to this build's Lean jobs. Mutating the process
-    -- environment would race other workspaces running in the same Lake.
-    let launcher := dir / "lean"
-    IO.FS.writeFile launcher s!"#!/bin/sh\nexport LEAN_SINTER_SOCKET={shellArg socket}\nexec {shellArg install.lean} \"$@\"\n"
-    IO.setAccessRights launcher {user := {read := true, execution := true}}
-    let .ok child ← (IO.Process.spawn {
-      cmd := worker.toString, args := #["decide-daemon", "--socket", socket.toString]
-      stdin := .piped, stdout := .piped, env := #[("LEAN_SINTER_LAKE", "1")]
-    }).toBaseIO | return ← ws.runBuildCore build cfg
-    try
-      -- EOF on the control pipe also stops the daemon if Lake is interrupted.
-      unless (← child.stdout.getLine) == "READY\n" do
-        return ← ws.runBuildCore build cfg
-      let env := {ws.lakeEnv with lean := {install with lean := launcher}}
-      let localWs : Workspace := {ws with lakeEnv := env}
-      localWs.runBuildCore build cfg
-    finally
-      child.kill (force := false)
-      discard child.wait
+    let withDaemon := fun (act : Bool → IO α) =>
+      if daemon then
+        withBuildService worker #["decide-daemon", "--socket", socket.toString] #[] act
+      else act false
+    withDaemon fun started => do
+      let withCompiler := fun (act : Bool → IO α) =>
+        if zygote then
+          withBuildService install.lean
+            #["--sinter-zygote", jobs.toString, "--preload-imports", "Init"]
+            #[("LEAN_PATH", ws.leanPath.toString)] act
+        else act false
+      withCompiler fun ready => do
+        unless started || ready do return ← ws.runBuildCore build cfg
+        -- Scope both sockets to this workspace. Concurrent builds in the same
+        -- Lake process must never see each other's launchers.
+        let launcher := dir / "lean"
+        let exportSocket := if started then s!"export LEAN_SINTER_SOCKET={shellArg socket}\n" else ""
+        let clientArgs := if ready then s!"{shellArg client} {shellArg jobs} " else ""
+        IO.FS.writeFile launcher s!"#!/bin/sh\n{exportSocket}exec {clientArgs}{shellArg install.lean} \"$@\"\n"
+        IO.setAccessRights launcher {user := {read := true, execution := true}}
+        let env := {ws.lakeEnv with lean := {install with lean := launcher}}
+        let localWs : Workspace := {ws with lakeEnv := env}
+        localWs.runBuildCore build cfg
 
 /-- Produce a build job in the Lake monad's workspace and await the result. -/
 @[inline] public def runBuild

@@ -4,7 +4,88 @@ Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Leonardo de Moura
 */
+#if defined(LEAN_SINTER_ZYGOTE) || defined(LEAN_SINTER_CLIENT)
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+constexpr size_t max_request = 128 * 1024;
+
+bool same_user(int fd) {
+    ucred cred{};
+    socklen_t size = sizeof(cred);
+    return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &size) == 0 &&
+        size == sizeof(cred) && cred.uid == geteuid();
+}
+
+int local_socket(char const * path, bool server) {
+    sockaddr_un addr{};
+    if (!*path || strlen(path) >= sizeof(addr.sun_path)) return -1;
+    addr.sun_family = AF_UNIX;
+    strcpy(addr.sun_path, path);
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    auto sa = reinterpret_cast<sockaddr *>(&addr);
+    if (server ? bind(fd, sa, sizeof(addr)) == 0 :
+        connect(fd, sa, sizeof(addr)) == 0 && same_user(fd)) return fd;
+    close(fd);
+    return -1;
+}
+}
+#endif
+
+#ifdef LEAN_SINTER_CLIENT
+// argv[1] is a build-private socket, argv[2] is the ordinary compiler launcher.
+// A packet is either accepted in full or not sent. Never retry a dispatched job.
+int main(int argc, char ** argv) {
+    if (argc < 3) return 2;
+    auto fallback = [&]() {
+        execv(argv[2], argv + 2);
+        return 127;
+    };
+    int fd = local_socket(argv[1], false);
+    if (fd < 0) return fallback();
+    int cwd = open(".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (cwd < 0) return fallback();
+    std::vector<char> data(sizeof(uint32_t));
+    uint32_t n = argc - 2;
+    memcpy(data.data(), &n, sizeof(n));
+    for (auto list : {argv + 2, environ}) {
+        for (; *list; ++list) {
+            size_t len = strlen(*list) + 1;
+            if (len > max_request - data.size()) return fallback();
+            data.insert(data.end(), *list, *list + len);
+        }
+    }
+    int fds[] = {cwd, STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO};
+    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(fds))]{};
+    iovec io{data.data(), data.size()};
+    msghdr msg{};
+    msg.msg_iov = &io;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof(control);
+    auto c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(fds));
+    memcpy(CMSG_DATA(c), fds, sizeof(fds));
+    if (sendmsg(fd, &msg, MSG_NOSIGNAL) < 0) return fallback();
+    close(cwd);
+    uint8_t status;
+    ssize_t bytes;
+    do { bytes = recv(fd, &status, 1, 0); } while (bytes < 0 && errno == EINTR);
+    return bytes == 1 ? status : 125;
+}
+#else
 #include <iostream>
+#include <mutex>
 #include <fstream>
 #include <signal.h>
 #include <cctype>
@@ -281,6 +362,238 @@ static void report_task_get_blocked_time(std::chrono::nanoseconds d) {
     }
 }
 
+#ifdef LEAN_SINTER_ZYGOTE
+#include <dirent.h>
+#include <dlfcn.h>
+#include <poll.h>
+#include <sys/prctl.h>
+#include <sys/signalfd.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unordered_map>
+
+namespace {
+// The runtime normally starts the libuv thread inside lean::initializer.
+// The build server does only synchronous file IO until the child resumes.
+static bool defer_uv;
+extern "C" void __real_initialize_libuv();
+extern "C" void __wrap_initialize_libuv() {
+    if (!defer_uv) __real_initialize_libuv();
+}
+
+// The release links this wrapper only into the compiler. A successful read
+// owns its regions, so hand each one out at most once per child. Check the
+// entire pointer chain for split .olean and .ir files. A different import
+// level, order, plugin or setup still goes through Lean's ordinary importer.
+struct mapped_part {
+    lean_object * result;
+    std::vector<lean_object *> deps;
+};
+using region_map = std::unordered_map<std::string, mapped_part>;
+static region_map * regions;
+static bool preloading;
+static std::mutex region_mutex;
+extern "C" lean_object * __real_lean_compacted_region_read(lean_object *, lean_object *);
+extern "C" lean_object * __wrap_lean_compacted_region_read(lean_object * path, lean_object * deps) {
+    if (!regions) return __real_lean_compacted_region_read(path, deps);
+    auto name = lean_string_cstr(path);
+    if (preloading) {
+        auto r = __real_lean_compacted_region_read(path, deps);
+        if (lean_io_result_is_ok(r)) {
+            lean_inc(r);
+            lean_mark_mt(r);
+            mapped_part part{r, {}};
+            for (size_t i = 0; i < lean_array_size(deps); ++i)
+                part.deps.push_back(lean_array_uget_borrowed(deps, i));
+            regions->emplace(name, std::move(part));
+        }
+        return r;
+    }
+    {
+        std::lock_guard<std::mutex> lock(region_mutex);
+        auto it = regions->find(name);
+        if (it != regions->end() && it->second.deps.size() == lean_array_size(deps)) {
+            bool match = true;
+            for (size_t i = 0; i < lean_array_size(deps); ++i)
+                match &= it->second.deps[i] == lean_array_uget_borrowed(deps, i);
+            if (match) {
+                auto r = it->second.result;
+                regions->erase(it);
+                return r;
+            }
+        }
+    }
+    return __real_lean_compacted_region_read(path, deps);
+}
+
+extern "C" lean_object * lean_sinter_preload_imports(lean_object *);
+
+bool single_threaded() {
+    DIR * dir = opendir("/proc/self/task");
+    if (!dir) return false;
+    unsigned count = 0;
+    while (auto entry = readdir(dir))
+        if (entry->d_name[0] != '.') ++count;
+    closedir(dir);
+    return count == 1;
+}
+
+void preload_provider() {
+    // Leave provider registration and its mutable caches to the interpreter.
+    // An explicit override may refer to an arbitrary plugin with constructors.
+    if (getenv("LEAN_SINTER_META_LIB")) return;
+    char exe[4096];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe));
+    if (n <= 0 || n >= static_cast<ssize_t>(sizeof(exe))) return;
+    std::string path(exe, n);
+    path.resize(path.rfind('/') + 1);
+    dlopen((path + "../lib/lean/libsinter_meta_jit.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+}
+
+struct job_request {
+    std::vector<char> data;
+    std::vector<char *> args;
+
+    bool receive(int fd) {
+        int fds[4];
+        alignas(cmsghdr) char control[CMSG_SPACE(sizeof(fds))]{};
+        data.resize(max_request);
+        iovec io{data.data(), data.size()};
+        msghdr msg{};
+        msg.msg_iov = &io;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control;
+        msg.msg_controllen = sizeof(control);
+        ssize_t n = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC);
+        auto c = CMSG_FIRSTHDR(&msg);
+        if (n <= static_cast<ssize_t>(sizeof(uint32_t)) || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
+            !c || c->cmsg_len != CMSG_LEN(sizeof(fds)) || c->cmsg_level != SOL_SOCKET ||
+            c->cmsg_type != SCM_RIGHTS || data[n-1] != '\0') return false;
+        memcpy(fds, CMSG_DATA(c), sizeof(fds));
+        if (fchdir(fds[0]) < 0) return false;
+        for (int i = 0; i < 3; ++i)
+            if (dup2(fds[i+1], i) < 0) return false;
+        for (int f : fds) close(f);
+        uint32_t count;
+        memcpy(&count, data.data(), sizeof(count));
+        if (!count) return false;
+        char * p = data.data() + sizeof(count);
+        char * end = data.data() + n;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (p >= end) return false;
+            args.push_back(p);
+            p += strlen(p) + 1;
+        }
+        args.push_back(nullptr);
+        // The server's launcher supplies the installed worker if Lake didn't
+        // override it. Everything else belongs to the individual invocation.
+        std::string worker = getenv("LEAN_SINTER_WORKER") ? getenv("LEAN_SINTER_WORKER") : "";
+        if (clearenv() != 0) return false;
+        while (p < end) {
+            char * eq = strchr(p, '=');
+            if (!eq) return false;
+            *eq = 0;
+            if (setenv(p, eq+1, 1) != 0) return false;
+            p = eq + 1 + strlen(eq+1) + 1;
+        }
+        if (!worker.empty() && setenv("LEAN_SINTER_WORKER", worker.c_str(), 0) != 0) return false;
+        return true;
+    }
+};
+
+// Only a worker returns to the option parser. Normal Lean compilation calls
+// IO.Process.exit, so the parent reports waitpid status, including signals.
+void serve_zygote(char const * path, char const * imports, job_request & job) {
+    bool trace = getenv("LEAN_SINTER_ZYGOTE_TRACE");
+    preload_provider();
+    if (imports && *imports) {
+        regions = new region_map;
+        preloading = true;
+        auto r = lean_sinter_preload_imports(lean_mk_string(imports));
+        if (!lean_io_result_is_ok(r)) _exit(1);
+        lean_dec(r);
+        preloading = false;
+        if (trace) std::cerr << "sinter-zygote: mapped " << regions->size() << " parts\n";
+    }
+    if (!single_threaded()) {
+        std::cerr << "sinter-zygote: refusing to fork a multithreaded process\n";
+        _exit(1);
+    }
+    sigset_t mask, original;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGCHLD);
+    sigaddset(&mask, SIGTERM);
+    if (sigprocmask(SIG_BLOCK, &mask, &original) < 0) _exit(1);
+    int events = signalfd(-1, &mask, SFD_CLOEXEC);
+    mode_t old = umask(0077);
+    int listener = local_socket(path, true);
+    umask(old);
+    if (listener < 0 || events < 0 || listen(listener, 128) != 0) _exit(1);
+    pid_t parent = getpid();
+    int control = getenv("LEAN_SINTER_LAKE") ? STDIN_FILENO : -1;
+    std::unordered_map<pid_t, int> clients;
+    std::cout << "READY" << std::endl;
+    for (;;) {
+        std::vector<pollfd> fds{{control, POLLIN, 0}, {events, POLLIN, 0}, {listener, POLLIN, 0}};
+        for (auto & [_, fd] : clients) fds.push_back({fd, 0, 0});
+        if (poll(fds.data(), fds.size(), -1) < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (fds[0].revents) break;
+        size_t index = 3;
+        for (auto & [pid, fd] : clients) {
+            if (fds[index++].revents & (POLLHUP | POLLERR)) kill(pid, SIGKILL);
+        }
+        if (fds[1].revents) {
+            signalfd_siginfo sig;
+            if (read(events, &sig, sizeof(sig)) != sizeof(sig) || sig.ssi_signo == SIGTERM) break;
+            int status;
+            pid_t pid;
+            while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+                auto it = clients.find(pid);
+                if (it == clients.end()) continue;
+                uint8_t rc = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+                send(it->second, &rc, 1, MSG_NOSIGNAL);
+                close(it->second);
+                clients.erase(it);
+            }
+        }
+        if (!(fds[2].revents & POLLIN)) continue;
+        int fd = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+        if (fd < 0) continue;
+        if (!same_user(fd)) { close(fd); continue; }
+        auto start = std::chrono::steady_clock::now();
+        pid_t pid = fork();
+        if (pid == 0) {
+            if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(125);
+            close(events);
+            close(listener);
+            for (auto & [_, other] : clients) close(other);
+            if (sigprocmask(SIG_SETMASK, &original, nullptr) || !job.receive(fd)) _exit(125);
+            close(fd);
+            return;
+        }
+        if (pid < 0) { close(fd); continue; }
+        if (trace) {
+            auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - start);
+            std::cerr << "sinter-zygote: fork " << pid << " " << us.count() << " us\n";
+        }
+        clients.emplace(pid, fd);
+    }
+    close(listener);
+    unlink(path);
+    for (auto & [pid, fd] : clients) {
+        kill(pid, SIGKILL);
+        close(fd);
+    }
+    while (waitpid(-1, nullptr, 0) > 0 || errno == EINTR) {}
+    _exit(0);
+}
+}
+#endif
+
 extern "C" LEAN_EXPORT int lean_main(int argc, char ** argv) {
 #ifdef LEAN_EMSCRIPTEN
     // When running in command-line mode under Node.js, we make system directories available in the virtual filesystem.
@@ -308,6 +621,9 @@ extern "C" LEAN_EXPORT int lean_main(int argc, char ** argv) {
     SetConsoleOutputCP(CP_UTF8);
 #endif
     auto init_start = std::chrono::steady_clock::now();
+#ifdef LEAN_SINTER_ZYGOTE
+    defer_uv = argc >= 2 && !strcmp(argv[1], "--sinter-zygote");
+#endif
     lean::initializer init;
     second_duration init_time = std::chrono::steady_clock::now() - init_start;
 
@@ -319,6 +635,18 @@ extern "C" LEAN_EXPORT int lean_main(int argc, char ** argv) {
         return 1;
     }
     lean_enable_initializer_execution();
+#ifdef LEAN_SINTER_ZYGOTE
+    job_request job;
+    if (defer_uv) {
+        if (argc != 3 && !(argc == 5 && !strcmp(argv[3], "--preload-imports"))) return 2;
+        serve_zygote(argv[2], argc == 5 ? argv[4] : nullptr, job);
+        argc = static_cast<int>(job.args.size() - 1);
+        argv = job.args.data();
+        defer_uv = false;
+        __real_initialize_libuv();
+        init_search_path();
+    }
+#endif
 
     int rc;
     object_ref shell_opts;
@@ -360,3 +688,4 @@ extern "C" LEAN_EXPORT int lean_main(int argc, char ** argv) {
     });
     return shell_rc;
 }
+#endif // LEAN_SINTER_CLIENT

@@ -7,6 +7,7 @@ module
 
 prelude
 import Init.System.Platform
+import Init.Data.String.Legacy
 public import Lean.Language.Lean
 public import Lean.Server.References
 public import Lean.Util.Profiler
@@ -265,6 +266,24 @@ private def setMainModule (snap : Language.Lean.InitialSnapshot) (m : Name) :
   { snap with
     result? := some { parsed with
       processedSnap := .finished none newProcessed } }
+
+/-- Populate the Linux compiler's region cache from the immutable toolchain only.
+No package search paths, extension initializers or per-module options enter the parent. -/
+@[export lean_sinter_preload_imports]
+private def preloadImports (names : String) : IO Unit := do
+  let path ← searchPathRef.get
+  try
+    searchPathRef.set (← getBuiltinSearchPath (← getBuildDir))
+    let mut imports := #[]
+    for s in names.splitOn "," do
+      let name := s.toName
+      unless [`Init, `Std, `Lean].contains name.getRoot &&
+          s.toList.all (fun c => c.isAlphanum || c == '.' || c == '_') do
+        throw <| IO.userError s!"unsupported toolchain import '{s}'"
+      imports := imports.push {module := name : Import}
+    discard <| (importModulesCore imports).run
+  finally
+    searchPathRef.set path
 
 def runFrontend
     (input : String)
