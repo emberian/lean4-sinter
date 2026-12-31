@@ -67,3 +67,16 @@ run lean --run ForgeReplay.lean "$TMP_DIR"
         grep -q "declaration 'earlier'" "$TMP_DIR/TwoErrors.$threads" || exit 1
     done
 ) || fail "replay body checks failed"
+
+(
+    export LEAN_PATH="$TMP_DIR" LEAN_NUM_THREADS=4
+    test_file="$PWD/ConcurrentReplay.lean"
+    # A relinked release keeps its matching Replay interface next to the checker objects.
+    obj=$(lean --print-prefix)/obj
+    if [[ -f "$obj/LeanChecker.setup.json" ]]; then
+        cd "$obj"
+        lean --setup LeanChecker.setup.json --run "$test_file"
+    else
+        lean --run "$test_file"
+    fi
+) || fail "concurrent fresh replay failed"

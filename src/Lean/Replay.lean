@@ -271,9 +271,13 @@ private def replayWithJobs (newConstants : @& Std.HashMap Name ConstantInfo)
       checkPostponedRecursors
   return s.env
 
-private def replayThreads : IO Nat := do
-  return ((← IO.getEnv "LEAN_NUM_THREADS").bind String.toNat?).getD
-    (System.Platform.Internal.getHardwareConcurrency ()).toNat
+private def replayThreads (fresh : Bool) : IO Nat := do
+  if let some threads := (← IO.getEnv "LEAN_NUM_THREADS").bind String.toNat? then
+    return threads
+  let cores := (System.Platform.Internal.getHardwareConcurrency ()).toNat
+  -- A full checker per worker can oversubscribe shared hosts and multiply
+  -- peak memory. Dedicated hosts can request more via LEAN_NUM_THREADS.
+  return if fresh then min cores 8 else cores
 
 /--
 "Replay" some constants into a `Kernel.Environment`, sending them to the kernel for checking.
@@ -283,7 +287,7 @@ or if there are malformed recursors or constructors for inductive types.
 -/
 public def replay (newConstants : @& Std.HashMap Name ConstantInfo) (env : Kernel.Environment) :
     IO Kernel.Environment := do
-  let threads ← replayThreads
+  let threads ← replayThreads false
   let maxJobs := if threads ≤ 1 || env.isDiagnosticsEnabled then 0 else max 256 (16 * threads)
   replayWithJobs newConstants env maxJobs
 
@@ -295,8 +299,10 @@ private opaque replayParallel (env : @& Kernel.Environment) (tree : @& ImportedT
 worker may outlive the caller's compacted regions. On any failure, replay in
 the original order to recover the precise kernel error and enclosing names. -/
 public def replayFresh (imported : ImportedConsts ConstantInfo) : IO Unit := do
-  let env := (← mkEmptyEnvironment).toKernelEnv
-  let threads ← replayThreads
+  -- An empty import owns its lookup cache. A shared empty map would retain
+  -- negative lookup keys pointing into regions the caller is about to free.
+  let env := (← finalizeImport default #[] {} 0 false false).toKernelEnv
+  let threads ← replayThreads true
   if threads > 1 then
     if ← replayParallel env imported.tree (· == ·) (min threads 64).toUSize then return
   let m := imported.foldl (fun m n c => m.insert n c) ({} : Std.HashMap Name ConstantInfo)
