@@ -1,17 +1,14 @@
-# Lean 4.37.1 with Sinter (`lake +sinter`)
+# Lean 4.37.1 with Sinter
 
-Drop-in high-performance Lean 4.37.1 toolchain powered by [**Sinter**](https://github.com/emberian/sinter):
-- **`7.10×–13.78×` faster (`9.50×` total speedup)** fresh import-closure kernel verification (`lake +sinter env leanchecker --fresh`) across Mathlib, LeanSAT, Seymour, Series, and Sinter closures (plus **`1.37×` faster single-thread** kernel checking via $O(N)$ spine-batched `infer_app` & flat checker caches),
-- **`8.74×–9.58×` faster cold verified executable builds** on large applications (`con-leche` 2,670 imports: `18.30–20.06 s` vs. `175.34 s` `leanc -O3`), **`174×` smaller static binaries** (`0 DT_NEEDED`), **`4.29×` lower median runtime RAM (`46 / 46` community projects)**, and **`< 1.0×` median runtime CPU (`0.963×–0.972×`, beating `leanc -O3` on `25 / 46` unmodified repos)**,
-- **Elaborator-side `Lean.Meta.{whnf,isDefEq}` & kernel conversion acceleration** (`22.41×` inner / `3.49×` whole-process dependent `Meta.isDefEq`, `9.81×–12.49×` on 97-goal `FixedPrefix`, `24.8×–28.5×` on `Paged`/`IndexSweep`),
-- **Zero-cold-tax native metaprogram, tactic, macro & `simproc` JIT** (`libsinter_meta_jit.so`, `0` `dlopen`s on cold files, persistent `.lake/build/sinter-meta` disk cache, inline Lean RC/tag fast-paths, and zero-`clang` `Module:dynlib` `.so` plugin generation),
-- **Single-threaded Linux copy-on-write `fork()` Lake build server**, deferred `.c` emission, and one build-scoped `AF_UNIX` `sinterc decide-daemon` shared across all parallel `lean` jobs.
+This fork integrates [Sinter](https://github.com/emberian/sinter) with Lean, Lake and `leanchecker` on Linux x86-64. Use `lake +sinter build` to try direct native builds, `lean +sinter` for elaboration and `lake +sinter env leanchecker --fresh` to check an import closure in parallel.
 
-No project configuration, `lakefile` edits, or environment variables are required after installation.
+On ten measured closures, [fresh replay](#parallel-fresh-replay) ran **about 9.5× faster** by geometric mean. [Native builds](#native-builds-and-the-community-zoo) and [metaprograms](#metaprogram-jit) had mixed results. The figures below identify their benchmark reports by IP number. Each report measured a specific snapshot on shared Linux hosts.
+
+> **The bundled `providers/bin/sinterc` is trusted.** Both `lean` and `leanchecker` use successful worker conversion answers directly. This puts the worker, its code generator and the generated code in the kernel’s trusted base. Fresh replay with this fork shares that trust boundary.
 
 ## Install on Linux x86-64
 
-Install `leanprover/lean4:v4.37.1` with elan. In a [Sinter checkout](https://github.com/emberian/sinter), set `LEAN_SRC` to this fork's source directory and adjust the libc++ headers path for your system. Use a new destination directory.
+Install `leanprover/lean4:v4.37.1` with elan and keep it installed. The new toolchain shares its headers, libraries and standard library modules. From a [Sinter checkout](https://github.com/emberian/sinter), point `LEAN_SRC` at a checkout of [the matching fork branch](https://github.com/emberian/lean4-sinter/tree/lean4-sinter-v4.37.1). Adjust the libc++ include path and choose a new destination directory.
 
 ```sh
 LEAN_SRC=/path/to/lean4-sinter \
@@ -20,107 +17,144 @@ LIBCXX_HEADERS=/usr/lib/llvm-19/include/c++/v1 \
 elan toolchain link sinter "$HOME/.toolchains/sinter"
 ```
 
-The installer needs Clang, libc++ headers, a C compiler and GNU binutils. It reuses `sinterc` and `libsinter_meta_jit.so` from `.lake/build` if both exist. Otherwise it builds them in a temporary directory, using `curl` and `sha256sum` to fetch and verify the ELF loader and native library sources from [Trjitt](https://github.com/emberian/trjitt/tree/d4705351543bee11a0c889a69591e6e75f63a284). For an offline installation, set `SINTER_TRJITT_SRC` to a checkout of that revision.
+The installer needs Clang, libc++ headers, a C compiler and GNU binutils. It reuses a complete set of provider artifacts from `.lake/build` or builds them in a temporary directory. For the latter it uses `curl` and `sha256sum` to fetch and verify sources from [Trjitt](https://github.com/emberian/trjitt/tree/d4705351543bee11a0c889a69591e6e75f63a284). For an offline install, set `SINTER_TRJITT_SRC` to a checkout of that revision.
 
-From a Lean project compatible with v4.37.1, run
+In a compatible project, select the toolchain per command. The project’s `lean-toolchain` and Lake configuration can stay unchanged.
 
 ```sh
 lake +sinter build
 lean +sinter MyProof.lean
+lake +sinter env leanchecker --fresh MyProject.Root
 ```
 
-The alias overrides the toolchain for one command. Leave the project's `lean-toolchain`, Lake configuration and source files unchanged. Keep the stock release installed because the new toolchain shares its headers, libraries and standard library modules.
+### Check a result independently
 
-## How `lake +sinter build` Works
+The [kernel](src/kernel/sinter_bool.h) validates the executable-relative path of `providers/bin/sinterc`. It checks the socket peer’s credentials and executable identity for a shared worker. If the daemon is unavailable or fails authentication, the kernel can start a private worker. An unbundled worker, refusal or malformed answer leaves the conversion to Lean (IP54, IP63). These identity checks do not verify the mathematics of a successful answer.
 
-- **Direct zero-C static executables ([Executable.lean](src/lake/Lake/Build/Executable.lean)):** For eligible `lean_exe` targets, Lake passes the transitive workspace `.olean`s and root `.olean` directly to `sinterc compile-olean` (using the pre-indexed toolchain catalog and checked stdlib templates), producing a freestanding static ELF in `.lake/build/bin` with **zero C compilation and zero system linker calls**.
-- **Direct IR `.so` module plugins ([Module.lean](src/lake/Lake/Build/Module.lean)) & deferred `.c` emission:** Lake defers `.c` emission during module elaboration until a native C facet actually requests it, and builds eligible `Module:dynlib` (`precompileModules = true` / `--load-dynlib`) shared objects directly from Lean IR via `sinterc compile-ir --plugin` without invoking `clang`.
-- **Linux COW `fork()` build server & shared `AF_UNIX` decision daemon ([Run.lean](src/lake/Lake/Build/Run.lean), [shell.cpp](src/util/shell.cpp)):** Across multi-module builds, Lake starts a single-threaded pre-`task_manager` Lean server that `fork()`s module compilation jobs with copy-on-write shared initialization and shares one authenticated `sinterc decide-daemon` over a private `AF_UNIX` socket.
-- **Automatic `leanc` fallback:** Targets with `supportInterpreter`, custom link objects/flags, or unsupported C FFI automatically fall back to the stock `leanc` build (`lake +sinter -v build` shows the reason).
+To disable worker reduction while retaining the fork, use the first command. For an independent kernel check of the same built closure, use the second command with the stock release. Replace `MyProject.Root` with your module name.
 
-## Kernel & Elaborator Acceleration, Parallel Replay, and Metaprogram JIT
+```sh
+LEAN_SINTER_WORKER=off lake +sinter env leanchecker --fresh MyProject.Root
+lake +leanprover/lean4:v4.37.1 env leanchecker --fresh MyProject.Root
+```
 
-**Kernel trust.** Both `lean` and `leanchecker` accept conversion answers from the bundled `providers/bin/sinterc` directly (verified by realpath and `SO_PEERCRED` executable identity relative to the running binary). The bundled worker and its code generator are part of the trusted base; unbundled paths, refusals, or malformed replies fall back to Lean reduction. Set `LEAN_SINTER_WORKER=off` for pure C++ kernel reduction without the worker, or replay outputs with stock `leanprover/lean4:v4.37.1` `leanchecker --fresh` as an external verifier.
+## What Lake builds
 
-- **Single-thread C++ kernel & elaborator (`type_checker.cpp`, `Lean.Meta.{WHNF,ExprDefEq}`):** Checked application inference (`infer_app`) batches full argument spines in $O(N)$ (`21.89×` faster on 256-arg dependent telescopes), checker tables use inline-hash linear probing with `is_prop` memoization (`-24.5%` 1-thread replay CPU across all roots), and `Lean.Meta.{whnf,isDefEq}` routes expensive metavar-free `.default`/`.all` reductions to `sinter::reduce` during elaboration while preserving `.reducible`/`.instances` transparency.
-- **Parallel topological `leanchecker --fresh` (`environment.cpp`, `Replay.lean`):** Fresh replay extracts dependency graphs in parallel C++ and verifies proof and opaque bodies concurrently across worker threads against each declaration's exact immutable predecessor environment, scaling across 8 striped `sinterc` sessions.
-- **Metaprograms, custom tactics, macros & `simproc`s (`ir_interpreter.cpp`, `libsinter_meta_jit.so`):** Counts calls in C++ (`0` `dlopen`s on cold files), shares compiled native entries across `evalConst` / `with_interpreter` calls, supports `0..16`-parameter functions, initialized `_closed_*` globals, string literals, mixed scalar constructors, Perceus `.reset`/`.reuse`, inline x86-64 `m_tag`/`m_rc` fast-paths, and persists relocatable native blobs in `.lake/build/sinter-meta`.
+- [Executables](src/lake/Lake/Build/Executable.lean) use `sinterc compile-olean` on the imported and root `.olean` files. Eligible self-contained programs become static ELF executables in `.lake/build/bin` without compiling module C or running a system linker. A toolchain catalog and archive can reuse native code, with checks after relocation (IP66, IP75).
+- [Foreign calls](https://github.com/emberian/sinter/blob/main/tests/run_foreign_abi.sh) use fixed SysV prototypes. Lake forwards supported `-L` and `-l` options and shared objects. Reachable C imports require a dynamic loader and libc. Local library paths must remain valid. The callee and its declared prototype are trusted. Borrowed strings and byte arrays must stay read-only and cannot be retained (IP84).
+- [Module plugins](src/lake/Lake/Build/Module.lean) can use `sinterc compile-ir --plugin` and the companion `sinter-ir-plugin`. A supported `Module:dynlib` uses Lean IR, generated C declarations for ABI checks, a prebuilt helper and `ld.lld`. The build skips per-module C compilation. Other eligible modules defer C emission until needed (IP61, IP65, IP74).
+- [Compiler processes](src/lake/Lake/Build/Run.lean) can fork from a single-threaded Linux server. Matching import headers can share checkpoints. Children revalidate inputs before elaboration. A private `AF_UNIX` socket lets jobs share a decision daemon with separate client sessions (IP63, IP70).
 
----
+Targets requiring interpreter support, extra object files, static archives or unsupported foreign signatures can fall back to `leanc`. Use `lake +sinter -v build` for details. Use `LAKE_SINTER_BACKEND=off` to select the standard builders independently of kernel reduction.
 
-## Measured Benchmarks on Linux x86-64
+## Parallel fresh replay
 
-### 1. Parallel Fresh Kernel Certification (`lake +sinter env leanchecker --fresh`, 8 CPUs)
+[Lean’s replay driver](src/Lean/Replay.lean) starts with an empty environment. The [C++ scheduler](src/kernel/environment.cpp) builds the dependency graph and checks ready declarations against immutable snapshots of already checked declarations. It verifies generated constructors and recursors and retries serially on failure to recover the original diagnostics. [Rejection tests](tests/pkg/leanchecker/ForgeReplay.lean) cover cycles, malformed bodies and bad generated declarations (IP55, IP64).
 
-Paired full-closure `leanchecker -v --fresh <Root>` runs against stock Lean `v4.37.1` (`6be762c`), verifying identical `.olean` SHA-256 digests from an empty kernel environment:
+[IP64’s integrated release](https://github.com/emberian/lean4-sinter/commit/40254ba) used default settings on an eight-CPU allocation. Each pair ran `leanchecker -v --fresh` from launch to exit on matching inputs, once per root, against stock Lean v4.37.1. The **9.47× geometric mean** weights each closure equally. The **9.73× ratio of summed wall times** gives longer runs more weight.
 
-| Root Closure (~100K–250K Transitive Decls) | Stock `v4.37.1` | `sinter` (8 CPUs) | Speedup |
+| Import root | Stock | Fork | Stock / fork |
 |---|---:|---:|---:|
-| **`Sinter.Runtime.FixedPrefix`** | `174.51 s` | **`12.66 s`** | **`13.78×`** |
-| **`Sinter.Runtime.Prefix.BigNat`** | `119.86 s` | **`11.01 s`** | **`10.88×`** |
-| **`Series.Misc.ENat`** | `186.41 s` | **`19.47 s`** | **`9.57×`** |
-| **`Sinter.Runtime.Prefix.Allocator`** | `101.48 s` | **`10.81 s`** | **`9.38×`** |
-| **`Seymour.Basic.Basic`** | `359.16 s` | **`38.57 s`** | **`9.31×`** |
-| **`ForbiddenMatrix.Containment`** | `85.29 s` | **`9.80 s`** | **`8.70×`** |
-| **`Mathlib.NumberTheory.FactorisationProperties`** | `96.74 s` | **`11.21 s`** | **`8.63×`** |
-| **`Mathlib.Combinatorics.Enumerative.Stirling`** | `87.41 s` | **`10.47 s`** | **`8.35×`** |
-| **`equational_theories.MemoFinOp`** | `81.53 s` | **`10.27 s`** | **`7.94×`** |
-| **`Std.Tactic.BVDecide`** | `51.54 s` | **`7.26 s`** | **`7.10×`** |
-| **Total Across All 10 Closures** | **`1,343.93 s`** | **`141.53 s`** | **`9.50×` (`9.24×` geomean)** |
+| `Sinter.Runtime.FixedPrefix` | 177.94 s | 12.62 s | 14.10× |
+| `Sinter.Runtime.Prefix.BigNat` | 121.31 s | 11.46 s | 10.59× |
+| `Sinter.Runtime.Prefix.Allocator` | 102.25 s | 10.62 s | 9.63× |
+| `Seymour.Basic.Basic` | 378.11 s | 38.47 s | 9.83× |
+| `Series.Misc.ENat` | 194.14 s | 20.76 s | 9.35× |
+| `Mathlib.NumberTheory.FactorisationProperties` | 99.78 s | 11.76 s | 8.49× |
+| `Mathlib.Combinatorics.Enumerative.Stirling` | 87.64 s | 10.69 s | 8.20× |
+| `Std.Tactic.BVDecide` | 58.65 s | 7.58 s | 7.73× |
+| `ForbiddenMatrix.Containment` | 90.42 s | 9.97 s | 9.07× |
+| `equational_theories.MemoFinOp` | 90.81 s | 10.07 s | 9.01× |
+| **Sum of ten runs** | **1,401.04 s** | **144.00 s** | **9.73×** |
 
-Pinned to **1 thread** (`LEAN_NUM_THREADS=1`), `lean4-sinter` still beats stock across **8 / 8** measured closures (`1.374×` geomean; `BigNat` `182.2 → 84.0 s` = `2.17×` faster at `2.91 → 1.47 GB` RSS; `Allocator` `157.0 → 81.2 s` = `1.93×` faster at `2.49 → 1.46 GB` RSS).
+The comparison covers the whole fork, including [kernel inference and conversion](src/kernel/type_checker.cpp). IP54 measured a 1.374× geometric mean across eight roots with one Lean thread on an earlier build. IP64’s separate isolated build with eight threads measured 9.17× by summed time. Peak memory can rise. For `Seymour.Basic.Basic` in the integrated run, peak RSS rose from 4,084,784 to 4,586,556 KiB. A full replay loads the closure and can exceed the memory needed to compile a single module.
 
-### 2. Native Executable Compilation & 46-Repo Community Lean 4 Zoo (`lake +sinter build`)
+## Elaboration and kernel decisions
 
-| Benchmark / Suite | Stock `v4.37.1` (`leanc -O3`) | `sinter` | Advantage |
-|---|---:|---:|---|
-| **`con-leche`** (`2,670` imports, cold verified build) | `175.34 s` · `161.9 MB` ELF | **`18.30–20.06 s` · `10.55 MB` static ELF** | **`8.74×–9.58×` faster compile**, `15.3×` smaller, `0 DT_NEEDED` |
-| **46-Repo Community Zoo — Runtime RAM (`VmHWM`)** | `~9.0–69.8 MB` | **`~2.08 MB` (`50.7 KB` summed live heap across all 46!)** | **Wins `46 / 46` repos (`4.29×` less RAM median)** |
-| **46-Repo Community Zoo — Runtime CPU** | `1.000×` baseline | **`0.963×–0.972×` median** (`seLe4n` `5.68×`, `percolator` `5.75×`, `LeanSerde` `3.79×`, `beamc` `2.65×`, `lean-regex` `2.66×`) | **Faster median CPU than `leanc -O3` (`25 / 46` wins)** |
-| **46-Repo Community Zoo — Compile + Link & Size** | `1.000×` | **`0.574×` full build (`2.95×` faster backend+link)** · **`174×` smaller ELF** | **Wins `45 / 46` build speed, `46 / 46` binary size** |
-| **Lake `examples/deps/bar`** (unmodified 8-module pkg) | `1.66 s` · `6.10 MB` · `8.48 MB` RSS | **`1.45 s` (`0.41 s` warm) · `26.7 KB` · `2.06 MB` RSS** | `0` `clang`/`ld` calls, `228×` smaller binary, `4.12×` less RAM |
+### Metavariable-neutral conversion
 
-### 3. Elaboration, Kernel `decide`, Open Conversion & Tactic JIT
+[`Lean.Meta.whnf`](src/Lean/Meta/WHNF.lean) and [`Lean.Meta.isDefEq`](src/Lean/Meta/ExprDefEq.lean) can probe the worker after ordinary checks. For eligible queries, identical applications of an unassigned metavariable share a rigid local on both sides. Distinct applications remain distinct. The worker never assigns a metavariable. A positive witness can close the comparison. A negative or inconclusive reply returns control to Lean, which can still make an assignment. Transparency and local-context guards remain in force.
 
-| Workload | Stock `v4.37.1` | `sinter` | Speedup & Artifact Check |
-|---|---:|---:|---|
-| **`IndexSweep.lean` / `Paged.lean`** (closed reflection) | — | All kernel hits | **`28.46×` / `24.78×` faster, `7.5×–7.8×` lower RSS** |
-| **Dependent `Lean.Meta.isDefEq`** (elaborator hook) | `1,458.8 ms` (`1,074.2 ms` inner) | **`418.2 ms` (`47.9 ms` inner)** | **`3.49×` process (`22.41×` inner)**, byte-identical `.olean` |
-| **Original 97-goal `FixedPrefix.lean`** (imports built) | `92.77 s` (`1.80 GB` RSS) | **`7.43–9.46 s` (`0.69 GB` RSS)** | **`9.81×–12.49×` faster, `2.59×` lower RSS**, identical `.olean` |
-| **`Prefix.Allocator` / `Prefix.BigNatChecks`** (imports built) | `53.94 s` / `63.77 s` | **`9.20 s` / `10.47 s`** | **`5.86×` / `6.09×` faster**, identical `.olean` |
-| **DeepMind `formal-conjectures` `Erdos1141Prop 1722`** | OOM (`> 2.66 GB` RSS) | **`2.62–3.57 s` / `1.54 GB` RSS** | Completes with standard `{propext, Classical.choice, Quot.sound}` |
-| **`OpenTable.lean` / `OpenPositive.lean`** (open `fvar` NbE) | `1.662 s` / `1.775 s` | **`0.501 s` / `0.611 s`** | **`3.32×` / `2.91×` faster**, identical `.olean` |
-| **`tests/meta_jit` clean 7-module package build** | `4.029 s` | **`1.489 s`** (`198,380` native JIT entries) | **`2.71×` faster clean package build**, identical `.olean`s |
-| **`Module.lean` / `Rewrite.lean` / `Subset.lean`** (tactic JIT) | `2.23 s` / `1.94 s` / `0.91 s` | **`0.40 s` / `0.57 s` / `0.52 s`** | **`5.58×` / `3.40×` / `1.75×` faster**, `0` RC leaks |
-| **`MathlibTest.Tactic.Ring.Ring`** (transitive Mathlib tactic) | `3.382 s` | **`1.986 s`** | **`1.70×` faster (`5 / 5` wins)**, identical `.olean` |
-| **Cold Mathlib controls (`Bool.Basic`, `MatrixOperations`)** | `0.677 s` / `0.742 s` | **`0.666 s` / `0.783 s`** | **`0` `dlopen`s** (zero startup tax on cold files) |
+[IP72](https://github.com/emberian/lean4-sinter/commit/4668736) compared the new path with the earlier fork, which already had the IP62 Meta hooks. Medians cover five alternating pairs, one Lean thread and a disabled metaprogram JIT. Inner time covers the measured operations. Process time also includes startup, elaboration, kernel checking and serialization.
 
----
+| Fixture | Inner time before → after | Inner speedup | Process before → after | Process speedup |
+|---|---:|---:|---:|---:|
+| Dependent equality with an unassigned function | 1,818.52 → 85.51 ms | **21.27×** | 2.207 → 0.482 s | **4.58×** |
+| `simp` with a custom discharger | 768.11 → 83.56 ms | 9.19× | 2.439 → 1.584 s | 1.54× |
+| Constructor at an unknown index | 125.52 → 88.85 ms | 1.41× | 0.645 → 0.574 s | 1.12× |
 
-## Configuration & Environment Variables
+These fixtures check that unknowns remain unassigned until needed. The [regression suite](tests/elab/metaSinter.lean) also exercises declines and required assignments. These results are specific to the measured probes.
 
-These settings are optional.
+### Demand JIT for decisions
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `LAKE_SINTER_BACKEND` | enabled | Set `off` to use the stock executable and plugin builders |
-| `LAKE_SINTER_ZYGOTE` | enabled on Linux | Set `off` to spawn fresh `lean` processes instead of forking from the Lake build server |
-| `LEAN_NUM_THREADS` | Hardware concurrency | Number of parallel threads for `lean`, `leanchecker`, and `sinterc` |
-| `LEAN_SINTER_WORKER` | `<toolchain>/providers/bin/sinterc` | Only the bundled provider can settle conversions. Use `off` to disable the worker and direct builds |
-| `LEAN_SINTER_SOCKET` | Managed by Lake | Authenticated `AF_UNIX` path for the build-scoped `sinterc decide-daemon` (set empty to force per-process workers) |
-| `LEAN_SINTER_META` | enabled | Set `off` to disable elaborator-side `Lean.Meta.{whnf,isDefEq}` worker probes while keeping kernel acceleration |
-| `LEAN_SINTER_FUEL` | `512` closed, `16384` open, `65536` in `leanchecker` | Local reduction budget before consulting `sinterc` |
-| `LEAN_SINTER_TRACE` | unset | Set `1` to log worker hits, byte sizes, microseconds, and refusals to `stderr` |
-| `LEAN_SINTER_CACHE_DIR` | `.lake/build/sinter-meta` / `$XDG_CACHE_HOME/sinter-meta` | Persistent on-disk native cache directory for `libsinter_meta_jit.so` (`off` disables disk caching) |
-| `LEAN_SINTER_DISABLE` | unset | Set `1` to disable automatic `libsinter_meta_jit.so` loading in `ir_interpreter.cpp` |
-| `LEAN_SINTER_META_LIB` | `<toolchain>/lib/lean/libsinter_meta_jit.so` | Explicit override path for `libsinter_meta_jit.so` |
-| `SINTER_META_TRACE` | unset | Set `1` to log per-declaration metaprogram JIT native compilations, fallbacks, and hit counts |
+The [decision worker](https://github.com/emberian/sinter/commit/eac4716) lowers a typed Boolean entry first. A call to an uncompiled slot requests that body and can discover more callees. A compatible new root can reuse compiled procedures. The worker evaluates the new query afresh.
 
----
+In IP71 the Allocator capture started with six slots for 1,645 declarations in **0.674 ms**. This measured planning alone, excluding quotation, decoding, purity checks, process launch and evaluation. In the Shape capture, the first run reached 54 procedures and a new root compiled one more in 411 µs. On a separate synthetic file the complete process took **1.93 s versus 1.48 s stock**. The three Prefix files used the graph evaluator for all 160 queries. A native worker reply can include graph evaluation and compiled residual branches (IP57, IP71).
 
-## Upstream Lean 4 Documentation & License
+### Metaprogram JIT
 
-This repository forks [`leanprover/lean4`](https://github.com/leanprover/lean4) at tag [`v4.37.1`](https://github.com/leanprover/lean4/releases/tag/v4.37.1) under the Apache 2.0 License (see [LICENSE](LICENSE)).
+The [interpreter](src/library/ir_interpreter.cpp) separately counts hot calls from tactics, macros, elaborators and `simproc`s. It loads `libsinter_meta_jit.so` on demand and can reuse relocatable code across processes. Unsupported functions can stay interpreted. IP56 recorded zero provider loads on two cold controls, with small timing differences. **Use a trusted local cache directory.** The cache holds executable input and its checksum only detects corruption (IP61).
 
-- [Lean 4 Homepage](https://lean-lang.org) · [Language Reference](https://lean-lang.org/doc/reference/latest/) · [Building Lean from Source](doc/make/index.md)
-- Companion zero-C compiler & verification repository: [**`emberian/sinter`**](https://github.com/emberian/sinter)
+- In [IP67](https://github.com/emberian/sinter/commit/629930c), fresh processes using an explicit provider and warm caches ran `Module.lean` **6.16×** and `Rewrite.lean` **4.20×** faster than stock. All five tested Mathlib files were slower than stock with automatic discovery. Their medians summed to **7.191 s stock versus 8.306 s on the fork**. The kernel worker was off.
+- The [Lean IR lifter](https://github.com/emberian/sinter/blob/main/Sinter/Frontend/LeanIrToAnf.lean) sends eligible explicit-RC functions directly through SSA, preserving effect order. In IP88, median process times **rose 25.1% for Module, 23.4% for Rewrite and 7.0% for Tally** against the previous provider. Warm execution also slowed. Heap access and small-Nat helpers still require calls. The output `.olean` files matched stock. The proof covers the functional scalar and control-flow fragment, excluding heap and host calls.
+
+## Native builds and the Community Zoo
+
+**Cold con-leche compilation took about 19 s** in [IP75’s earlier run](https://github.com/emberian/sinter/commit/3c6cbc8). This started from 2,670 compiled inputs in a fresh process without a project cache. The filesystem cache was left in place. The recorded `leanc -O3` build from generated C took 175.34 s.
+
+| `olean-compare` build, including native replay | Wall time |
+|---|---:|
+| Earlier compiler, without catalog / with installed archive | 18.86 / 19.66 s |
+| [Later compiler with debug information](https://github.com/emberian/sinter/commit/1c92d39), without catalog / with installed archive | 25.98 / 23.66 s |
+| Clean `lake +sinter build` from source, earlier compiler with updated fuel budget | 112.29 s |
+
+The later installed build was **7.41×** faster than the recorded C build. Both direct paths passed 43/43 CLI checks on each revision. The later build includes several other changes, so the timing difference cannot isolate debug information costs.
+
+**Community Zoo.** [IP59](https://github.com/emberian/sinter/commit/eb85a40) matched 46/46 checksums using [selected workloads and drivers](https://github.com/emberian/sinter/blob/main/tests/community_zoo.py). The table reports medians of per-project ratios against `leanc -O3 -DNDEBUG`. The serial execution measurements include process startup.
+
+| Metric | Sinter / Lean | Lower with Sinter |
+|---|---:|---:|
+| Process CPU | 0.972× | 24/46 |
+| Wall time | 0.985× | 23/46 |
+| Peak RSS (`VmHWM`) | 0.235× | 46/46 |
+| Source through link | 0.591× | 45/46 |
+
+Rotating the same binaries yielded 0.963× CPU and 25/46 wins. `lean4-parseit` used 3.659× stock CPU in the serial run. In IP75’s sample of eleven Zoo executables the direct compiler achieved a 2.230× geometric mean speedup. The corresponding clean Lake builds were slightly slower than stock (**0.978×** speedup).
+
+**Clean packages.** In IP70, Tandem improved from 10.568 to 5.053 s, while KernelKey including `tie` slowed from 22.179 to 27.417 s. Sampled peak proportional memory across the process tree rose on four of five workloads. All 116 module artifacts matched stock per pass. The whole-toolchain comparison includes changes beyond import sharing. Tandem was also faster than stock with checkpoints disabled.
+
+### Other compiler and runtime features
+
+These are [Sinter compiler and runtime facilities](https://github.com/emberian/sinter#compiler-and-runtime). Some require a direct CLI invocation or a native emitter client.
+
+| Facility | Scope and limits |
+|---|---|
+| Separate compilation (IP82) | `sinterc compile-mod` writes objects and `.sinter.rmeta` interfaces. `link-mods` replays reachable code for Linux x86-64. With `--thinlto`, consumers must rebuild if a pinned unfolding changes. Resident rebuilds won on the eight-module fixture. Fresh-process rebuilds lost to whole-program compilation on both fixtures. |
+| Autovectorization (IP83) | Independent scalar pairs and counted maps can use SIMD. The flat-add loop sped up about 1.89× on x86-64 (about 1.81× on repeat). Across 42 programs wall time was essentially flat. **`mandelbrot` slowed by 21.6%** and the regression repeated on another CPU. The selector packs a multiply pair whose results immediately return to scalar registers. |
+| DWARF and stack probes (IP86) | Freestanding Linux x86-64 executables include unwind tables and declaration ordinals, which can differ from source line numbers. Stack probes require an OS or runtime guard page to catch overflow. |
+| Stacklets and epoll (IP87) | The native emitter offers one-shot resume tickets and a Linux reactor. A single test thread completed 10,000 pipe and timer waits. Callers manage roots and stack space. Lean’s synchronous I/O stays synchronous. |
+| Incinerator (IP89, IP90) | Eligible local leaves can use traced storage. Highly shared immutable graphs can become traced, and local cycle GC can reclaim counted reference cycles. At 500,000 discarded `IO.Ref` cycles the test measured 2,120 KiB peak RSS versus 32,736 KiB stock. Concurrent collection requires scheduler cooperation and roots. |
+
+## Configuration
+
+| Variable | Effect |
+|---|---|
+| `LAKE_SINTER_BACKEND=off` | Use the standard executable and plugin builders. |
+| `LAKE_SINTER_ZYGOTE=off` | Launch fresh compiler processes on Linux. |
+| `LAKE_SINTER_CHECKPOINTS` | The default `auto` shares repeated import headers. `on` admits first uses and `off` keeps the server without checkpoints. |
+| `LEAN_NUM_THREADS` | Control Lean parallelism. Fresh replay defaults to at most eight workers. Set `1` for serial replay. |
+| `LEAN_SINTER_WORKER=off` | Disable worker reduction and Lake’s direct Sinter builds. Only the bundled provider can settle kernel conversions. |
+| `LEAN_SINTER_SOCKET` | Lake normally manages the socket. Set the variable to an empty string for per-process workers. |
+| `LEAN_SINTER_META=off` | Disable elaborator conversion probes while keeping kernel worker reduction. |
+| `LEAN_SINTER_FUEL` | Override local reduction budgets before a worker probe. The Lake compiler server and installed `leanchecker` use a higher default than standalone `lean`. |
+| `LEAN_SINTER_TRACE=1` | Log worker requests, timings and refusals. |
+| `LEAN_SINTER_DISABLE=1` | Disable the interpreter’s metaprogram JIT independently of the decision worker. |
+| `LEAN_SINTER_META_LIB` | Override the automatically discovered `libsinter_meta_jit.so` with a trusted provider. An explicit path changes the loading policy. |
+| `LEAN_SINTER_CACHE_DIR` | Select a private executable cache or set `off` to disable disk caching. The default tries `.lake/build/sinter-meta` and then the user cache. |
+| `SINTER_META_TRACE=1` and `SINTER_META_CACHE_TRACE=1` | Trace interpreter dispatch and provider cache activity, respectively. |
+
+## Upstream documentation and license
+
+This repository forks [Lean v4.37.1](https://github.com/leanprover/lean4/releases/tag/v4.37.1) under the [Apache 2.0 License](LICENSE).
+
+[Lean homepage](https://lean-lang.org) · [Language reference](https://lean-lang.org/doc/reference/latest/) · [Building Lean](doc/make/index.md) · [Sinter compiler](https://github.com/emberian/sinter)
