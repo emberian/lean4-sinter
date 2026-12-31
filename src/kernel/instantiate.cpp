@@ -12,29 +12,40 @@ Author: Leonardo de Moura
 #include "kernel/instantiate.h"
 
 namespace lean {
-expr instantiate(expr const & a, size_t start, size_t n, expr const * subst) {
+// Both the kernel's expr buffer and Lean's array can be indexed without copying.
+static expr const & subst_at(expr const * subst, size_t i) { return subst[i]; }
+static expr const & subst_at(object * const * subst, size_t i) { return TO_REF(expr, subst[i]); }
+
+template<bool Rev, typename T>
+static expr instantiate_core(expr const & a, size_t start, size_t n, T const * subst) {
     if (start >= get_loose_bvar_range(a) || n == 0)
         return a;
-    // The loose bvar range has 20 bits. Narrowing keeps the arithmetic of this hot traversal at 32 bits.
     unsigned s = static_cast<unsigned>(start);
+    auto replace_var = [=](expr const & m, unsigned offset) -> expr {
+        // A bvar's cached range is exactly its index plus one. The skip predicate
+        // ensures that the index is at least s + offset and fits in 20 bits.
+        unsigned idx = get_loose_bvar_range(m) - 1;
+        size_t i = idx - s - offset;
+        if (i >= n)
+            return mk_bvar(idx - n);
+        expr const & v = subst_at(subst, Rev ? n - 1 - i : i);
+        if (!offset || !has_loose_bvars(v))
+            return v;
+        return lift_loose_bvars(v, offset);
+    };
+    if (is_bvar(a))
+        return replace_var(a, 0);
     return replace_tpl(a, [=](expr const & m, unsigned offset) -> optional<expr> {
-            unsigned s1 = s + offset;
-            if (is_bvar(m)) {
-                nat const & vidx = bvar_idx(m);
-                if (vidx >= s1) {
-                    size_t h = s1 + n;
-                    if (h < s1 /* overflow, h is bigger than any vidx */ || (vidx.is_small() && vidx.get_small_value() < h)) {
-                        return some_expr(lift_loose_bvars(subst[vidx.get_small_value() - s1], offset));
-                    } else {
-                        return some_expr(mk_bvar(vidx - nat(n)));
-                    }
-                }
-            }
+            if (is_bvar(m))
+                return some_expr(replace_var(m, offset));
             return none_expr();
         }, true, [=](expr const & m, unsigned offset) {
-            unsigned s1 = s + offset;
-            return s1 < s || s1 >= get_loose_bvar_range(m);
+            return s + offset >= get_loose_bvar_range(m);
         });
+}
+
+expr instantiate(expr const & a, size_t start, size_t n, expr const * subst) {
+    return instantiate_core<false>(a, start, n, subst);
 }
 
 expr instantiate(expr const & e, size_t n, expr const * s) { return instantiate(e, 0, n, s); }
@@ -42,38 +53,11 @@ expr instantiate(expr const & e, size_t i, expr const & s) { return instantiate(
 expr instantiate(expr const & e, expr const & s) { return instantiate(e, 0, s); }
 
 extern "C" LEAN_EXPORT object * lean_expr_instantiate1(object * a0, object * e0) {
-    expr const & a = reinterpret_cast<expr const &>(a0);
-    if (!has_loose_bvars(a)) {
-        lean_inc(a0);
-        return a0;
-    }
-    expr const & e = reinterpret_cast<expr const &>(e0);
-    expr r = instantiate(a, 1, &e);
-    return r.steal();
+    return instantiate_core<false>(TO_REF(expr, a0), 0, 1, &e0).steal();
 }
 
-static object * lean_expr_instantiate_core(b_obj_arg a0, size_t n, object** subst) {
-    expr const & a = reinterpret_cast<expr const &>(a0);
-    if (!has_loose_bvars(a) || n == 0) {
-        lean_inc(a0);
-        return a0;
-    }
-    expr r = replace_tpl(a, [=](expr const & m, unsigned offset) -> optional<expr> {
-            if (is_bvar(m)) {
-                nat const & vidx = bvar_idx(m);
-                if (vidx >= offset) {
-                    size_t h = offset + n;
-                    if (h < offset /* overflow, h is bigger than any vidx */ || (vidx.is_small() && vidx.get_small_value() < h)) {
-                        object * v = subst[vidx.get_small_value() - offset];
-                        return some_expr(lift_loose_bvars(TO_REF(expr, v), offset));
-                    } else {
-                        return some_expr(mk_bvar(vidx - nat(n)));
-                    }
-                }
-            }
-            return none_expr();
-        }, true, [](expr const & m, unsigned offset) { return offset >= get_loose_bvar_range(m); });
-    return r.steal();
+static object * lean_expr_instantiate_core(b_obj_arg a0, size_t n, object ** subst) {
+    return instantiate_core<false>(TO_REF(expr, a0), 0, n, subst).steal();
 }
 
 extern "C" LEAN_EXPORT object * lean_expr_instantiate(b_obj_arg a, b_obj_arg subst) {
@@ -95,46 +79,11 @@ extern "C" LEAN_EXPORT object * lean_expr_instantiate_range(b_obj_arg a, b_obj_a
 }
 
 expr instantiate_rev(expr const & a, size_t n, expr const * subst) {
-    if (!has_loose_bvars(a))
-        return a;
-    return replace_tpl(a, [=](expr const & m, unsigned offset) -> optional<expr> {
-            if (is_bvar(m)) {
-                nat const & vidx = bvar_idx(m);
-                if (vidx >= offset) {
-                    size_t h = offset + n;
-                    if (h < offset /* overflow, h is bigger than any vidx */ || (vidx.is_small() && vidx.get_small_value() < h)) {
-                        return some_expr(lift_loose_bvars(subst[n - (vidx.get_small_value() - offset) - 1], offset));
-                    } else {
-                        return some_expr(mk_bvar(vidx - nat(n)));
-                    }
-                }
-            }
-            return none_expr();
-        }, true, [](expr const & m, unsigned offset) { return offset >= get_loose_bvar_range(m); });
+    return instantiate_core<true>(a, 0, n, subst);
 }
 
 static object * lean_expr_instantiate_rev_core(object * a0, size_t n, object ** subst) {
-    expr const & a = reinterpret_cast<expr const &>(a0);
-    if (!has_loose_bvars(a)) {
-        lean_inc(a0);
-        return a0;
-    }
-    expr r = replace_tpl(a, [=](expr const & m, unsigned offset) -> optional<expr> {
-            if (is_bvar(m)) {
-                nat const & vidx = bvar_idx(m);
-                if (vidx >= offset) {
-                    size_t h = offset + n;
-                    if (h < offset /* overflow, h is bigger than any vidx */ || (vidx.is_small() && vidx.get_small_value() < h)) {
-                        object * v = subst[n - (vidx.get_small_value() - offset) - 1];
-                        return some_expr(lift_loose_bvars(TO_REF(expr, v), offset));
-                    } else {
-                        return some_expr(mk_bvar(vidx - nat(n)));
-                    }
-                }
-            }
-            return none_expr();
-        }, true, [](expr const & m, unsigned offset) { return offset >= get_loose_bvar_range(m); });
-    return r.steal();
+    return instantiate_core<true>(TO_REF(expr, a0), 0, n, subst).steal();
 }
 
 extern "C" LEAN_EXPORT object * lean_expr_instantiate_rev(b_obj_arg a, b_obj_arg subst) {

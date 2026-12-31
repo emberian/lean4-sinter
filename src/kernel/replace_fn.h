@@ -61,6 +61,7 @@ public:
     replace_cache() {}
     replace_cache(replace_cache const &) = delete;
     ~replace_cache() {
+        if (!m_size) return;
         for (size_t i = 0; i <= m_mask; i++)
             if (m_slots[i].m_key)
                 lean_dec(m_slots[i].m_val);
@@ -97,6 +98,8 @@ struct replace_skip_none {
     bool operator()(expr const &, unsigned) const { return false; }
 };
 
+extern "C" object * lean_expr_mk_app(obj_arg f, obj_arg a);
+
 template<typename F, typename S>
 class replace_rec_fn {
     replace_cache m_cache;
@@ -110,11 +113,12 @@ class replace_rec_fn {
         return r;
     }
 
-    expr apply(expr const & e, unsigned offset) {
+    expr apply(expr const & e, unsigned offset, bool root = false) {
         if (m_skip(e, offset))
             return e;
         bool shared = false;
-        if (m_use_cache && !is_likely_unshared(e)) {
+        // No proper subterm of an expression DAG can be the root.
+        if (!root && m_use_cache && !is_likely_unshared(e)) {
             if (lean_object * r = m_cache.find(e.raw(), offset))
                 return expr(r, true);
             shared = true;
@@ -138,7 +142,10 @@ class replace_rec_fn {
             case expr_kind::App: {
                 expr new_f = apply(app_fn(e), offset);
                 expr new_a = apply(app_arg(e), offset);
-                return save_result(e, offset, update_app(e, new_f, new_a), shared);
+                if (is_eqp(new_f, app_fn(e)) && is_eqp(new_a, app_arg(e)))
+                    return save_result(e, offset, e, shared);
+                // Transfer both owned children directly to the new application.
+                return save_result(e, offset, expr(lean_expr_mk_app(new_f.steal(), new_a.steal())), shared);
             }
             case expr_kind::Pi: case expr_kind::Lambda: {
                 expr new_d = apply(binding_domain(e), offset);
@@ -158,7 +165,7 @@ class replace_rec_fn {
 public:
     replace_rec_fn(F const & f, S const & skip, bool use_cache):m_f(f), m_skip(skip), m_use_cache(use_cache) {}
 
-    expr operator()(expr const & e) { return apply(e, 0); }
+    expr operator()(expr const & e) { return apply(e, 0, true); }
 };
 
 /** \brief `replace` for a statically known `f`, avoiding the `std::function` indirection at every visited node.

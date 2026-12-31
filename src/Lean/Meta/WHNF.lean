@@ -332,6 +332,16 @@ private def reduceQuotRec (recVal  : QuotVal) (recArgs : Array Expr) (failK : Un
 -- ===========================
 
 mutual
+  private partial def getStuckMajor? (major : Expr) : MetaM (Option MVarId) := do
+    -- A failed matcher reduction may already have normalized this major. Repeating that
+    -- work at each enclosing recursor can be exponential. Local definitions and types
+    -- can hide metavariables even when the major itself contains none.
+    if !major.hasExprMVar && (!major.hasFVar || (← getLCtx).all fun d => !d.hasExprMVar) then
+      let ctx ← read
+      if !ctx.trackZetaDelta && ctx.customCanUnfoldPredicate?.isNone && !(← isDiagnosticsEnabled) then
+        return none
+    getStuckMVar? (← whnf major)
+
   private partial def isRecStuck? (recVal : RecursorVal) (recArgs : Array Expr) : MetaM (Option MVarId) :=
     if recVal.k then
       -- TODO: improve this case
@@ -339,18 +349,14 @@ mutual
     else do
       let majorIdx := recVal.getMajorIdx
       if h : majorIdx < recArgs.size then do
-        let major := recArgs[majorIdx]
-        let major ← whnf major
-        getStuckMVar? major
+        getStuckMajor? recArgs[majorIdx]
       else
         return none
 
   private partial def isQuotRecStuck? (recVal : QuotVal) (recArgs : Array Expr) : MetaM (Option MVarId) :=
     let process? (majorPos : Nat) : MetaM (Option MVarId) :=
       if h : majorPos < recArgs.size then do
-        let major := recArgs[majorPos]
-        let major ← whnf major
-        getStuckMVar? major
+        getStuckMajor? recArgs[majorPos]
       else
         return none
     match recVal.kind with

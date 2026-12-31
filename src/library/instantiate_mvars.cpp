@@ -227,6 +227,8 @@ class instantiate_direct_fn {
     expr visit_nonmvar_app(expr const & e) {
         expr new_a = visit(app_arg(e));
         expr const & fn = app_fn(e);
+        if (!has_mvar(fn))
+            return update_app(e, fn, new_a);
         expr new_f = is_app(fn) ? visit_nonmvar_app(fn) : visit(fn);
         return update_app(e, new_f, new_a);
     }
@@ -245,6 +247,10 @@ class instantiate_direct_fn {
     }
 
     expr visit_app(expr const & e) {
+        // A rigid prefix cannot trigger head beta reduction. Still visit
+        // level assignments in the prefix and expression assignments in the argument.
+        if (!has_expr_mvar(app_fn(e)))
+            return visit_nonmvar_app(e);
         expr const & f = get_app_fn(e);
         if (!is_mvar(f)) {
             return visit_nonmvar_app(e);

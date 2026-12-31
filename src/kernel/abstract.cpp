@@ -13,7 +13,7 @@ Author: Leonardo de Moura
 namespace lean {
 expr abstract(expr const & e, size_t n, expr const * subst) {
     lean_assert(std::all_of(subst, subst+n, [](expr const & e) { return !has_loose_bvars(e) && is_fvar(e); }));
-    if (!has_fvar(e))
+    if (!n || !has_fvar(e))
         return e;
     return replace_tpl(e, [=](expr const & m, unsigned offset) -> optional<expr> {
             if (is_fvar(m)) {
@@ -32,7 +32,14 @@ expr abstract(expr const & e, size_t n, expr const * subst) {
 static object * lean_expr_abstract_core(object * e0, size_t n, object * subst) {
     lean_assert(n <= lean_array_size(subst));
     expr const & e = reinterpret_cast<expr const &>(e0);
-    if (!has_fvar(e) && !has_mvar(e)) {
+    // Abstracting one variable only needs subtrees of its kind. Universe
+    // metavariables cannot match an expression variable.
+    bool match_fvars = n && (n != 1 || is_fvar_core(lean_array_get_core(subst, 0)));
+    bool match_mvars = n && (n != 1 || is_mvar_core(lean_array_get_core(subst, 0)));
+    auto skip = [=](expr const & m, unsigned) {
+        return !(match_fvars && has_fvar(m)) && !(match_mvars && has_expr_mvar(m));
+    };
+    if (skip(e, 0)) {
         lean_inc(e0);
         return e0;
     }
@@ -52,7 +59,7 @@ static object * lean_expr_abstract_core(object * e0, size_t n, object * subst) {
                 return none_expr();
             }
             return none_expr();
-        }, true, [](expr const & m, unsigned) { return !has_fvar(m) && !has_mvar(m); });
+        }, true, skip);
     return r.steal();
 }
 

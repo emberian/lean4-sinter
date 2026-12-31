@@ -15,9 +15,79 @@ Author: Leonardo de Moura, Mac Malone
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#if defined(__GLIBC__) && defined(__x86_64__)
+#include <link.h>
+#include <cstring>
+#endif
 #endif
 
 namespace lean {
+
+#if defined(__GLIBC__) && defined(__x86_64__)
+namespace {
+// The main executable remains mapped for the life of the process. Only borrow
+// its relocated dynamic tables, never those of unloadable plugins.
+struct main_symbols {
+    Elf64_Addr base = 0;
+    Elf64_Sym const * symbols = nullptr;
+    char const * strings = nullptr;
+    uint32_t const * hash = nullptr;
+
+    main_symbols() {
+        dl_iterate_phdr([](dl_phdr_info * info, size_t, void * data) {
+            if (*info->dlpi_name) return 1;
+            auto & self = *static_cast<main_symbols *>(data);
+            self.base = info->dlpi_addr;
+            for (unsigned i = 0; i < info->dlpi_phnum; ++i) {
+                auto const & ph = info->dlpi_phdr[i];
+                if (ph.p_type != PT_DYNAMIC) continue;
+                // glibc relocates dynamic pointers in writable dynamic sections.
+                if (!(ph.p_flags & PF_W)) return 1;
+                auto dyn = reinterpret_cast<Elf64_Dyn const *>(self.base + ph.p_vaddr);
+                for (; dyn->d_tag != DT_NULL; ++dyn) {
+                    auto ptr = dyn->d_un.d_ptr;
+                    switch (dyn->d_tag) {
+                    case DT_SYMTAB: self.symbols = reinterpret_cast<Elf64_Sym const *>(ptr); break;
+                    case DT_STRTAB: self.strings = reinterpret_cast<char const *>(ptr); break;
+                    case DT_GNU_HASH: self.hash = reinterpret_cast<uint32_t const *>(ptr); break;
+                    }
+                }
+                break;
+            }
+            return 1;
+        }, this);
+    }
+};
+}
+
+// dladdr1 searches by address, scanning hundreds of thousands of exported
+// symbols. The metaprogram provider already has both the name and dlsym result.
+// Verify both in the executable's GNU hash bucket or defer to the loader.
+extern "C" LEAN_EXPORT Elf64_Sym const * lean_sinter_main_symbol(char const * name, void const * addr) {
+    static main_symbols const main;
+    auto table = main.hash;
+    if (!table || !main.symbols || !main.strings || !table[0]) return nullptr;
+    uint32_t h = 5381;
+    for (auto p = reinterpret_cast<unsigned char const *>(name); *p; ++p)
+        h = 33 * h + *p;
+    // Four header words, a 64-bit bloom filter, then buckets and chains.
+    auto buckets = table + 4 + 2 * table[2];
+    auto chains = buckets + table[0];
+    uint32_t i = buckets[h % table[0]];
+    if (!i || i < table[1]) return nullptr;
+    for (;; ++i) {
+        uint32_t word = chains[i - table[1]];
+        if ((word | 1) == (h | 1)) {
+            auto const & sym = main.symbols[i];
+            if (sym.st_shndx != SHN_UNDEF && sym.st_shndx < SHN_LORESERVE &&
+                main.base + sym.st_value == reinterpret_cast<uintptr_t>(addr) &&
+                std::strcmp(main.strings + sym.st_name, name) == 0)
+                return &sym;
+        }
+        if (word & 1) return nullptr;
+    }
+}
+#endif
 
 static lean_external_class * g_dynlib_external_class = nullptr;
 static lean_external_class * g_dynlib_symbol_external_class = nullptr;
