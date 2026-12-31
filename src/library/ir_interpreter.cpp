@@ -200,6 +200,35 @@ object_ref const & decl_info(decl const & b) { lean_assert(decl_tag(b) == decl_k
 nat const & decl_max_jp(decl const & b) { return cnstr_get_ref_t<nat>(decl_info(b), 1); }
 nat const & decl_max_var(decl const & b) { return cnstr_get_ref_t<nat>(decl_info(b), 2); }
 
+// Name.quickLt orders by the full hash first. Cache only an ordinal,
+// never a pointer into a compacted region. A collision (or duplicate)
+// takes the ordinary Lean search, preserving its choice among equals.
+extern "C" LEAN_EXPORT size_t lean_ir_decl_index_hint(b_obj_arg decls, b_obj_arg n) {
+    static constexpr size_t capacity = 4096;
+    static thread_local uint32_t indices[capacity]{};
+    size_t size = lean_array_size(decls);
+    uint64_t hash = lean_name_hash(n);
+    auto hash_at = [&](size_t i) {
+        return lean_name_hash(lean_ctor_get(lean_array_uget_borrowed(decls, i), 0));
+    };
+    auto & hint = indices[hash & (capacity - 1)];
+    size_t i = hint;
+    if (i >= size || hash_at(i) != hash) {
+        size_t lo = 0, hi = size;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (hash_at(mid) < hash) lo = mid + 1;
+            else hi = mid;
+        }
+        i = lo;
+        if (i == size || hash_at(i) != hash) return size;
+        hint = static_cast<uint32_t>(i);
+    }
+    if ((i && hash_at(i - 1) == hash) || (i + 1 < size && hash_at(i + 1) == hash))
+        return size;
+    return i;
+}
+
 extern "C" object * lean_ir_find_env_decl(object * env, object * n);
 option_ref<decl> find_ir_decl(elab_environment const & env, name const & n) {
     return option_ref<decl>(lean_ir_find_env_decl(env.to_obj_arg(), n.to_obj_arg()));
@@ -383,16 +412,26 @@ LEAN_THREAD_PTR(interpreter, g_interpreter);
    arguments and results on the heap. */
 enum class prim_kind : uint8_t {
     none,
+    nat_add, nat_sub, nat_mul, nat_dec_eq, nat_dec_lt, nat_dec_le, string_dec_eq,
     usize_add, usize_sub, usize_mul, usize_div, usize_mod, usize_land, usize_lor, usize_xor,
     usize_shift_left, usize_shift_right, usize_dec_eq, usize_dec_lt, usize_dec_le,
     usize_of_nat, usize_to_nat, usize_to_uint64,
     uint64_add, uint64_sub, uint64_mul, uint64_div, uint64_mod, uint64_land, uint64_lor, uint64_xor,
     uint64_shift_left, uint64_shift_right, uint64_dec_eq, uint64_dec_lt, uint64_dec_le,
     uint64_to_usize,
-    array_uget, array_uget_borrowed, array_uset, array_usize
+    array_uget, array_uget_borrowed, array_uset, array_usize, array_size
 };
 
 static constexpr struct { char const * m_prefix; char const * m_fn; prim_kind m_kind; } g_prims[] = {
+    {"Nat", "add", prim_kind::nat_add},
+    {"Nat", "sub", prim_kind::nat_sub},
+    {"Nat", "mul", prim_kind::nat_mul},
+    {"Nat", "decEq", prim_kind::nat_dec_eq},
+    {"Nat", "beq", prim_kind::nat_dec_eq},
+    {"Nat", "decLt", prim_kind::nat_dec_lt},
+    {"Nat", "decLe", prim_kind::nat_dec_le},
+    {"String", "decEq", prim_kind::string_dec_eq},
+    {"Array", "size", prim_kind::array_size},
     {"USize", "add", prim_kind::usize_add},
     {"USize", "sub", prim_kind::usize_sub},
     {"USize", "mul", prim_kind::usize_mul},
@@ -1158,9 +1197,10 @@ private:
                     expr const & e = fn_body_vdecl_expr(b);
                     fn_body const & cont = fn_body_vdecl_cont(b);
                     // tail recursion?
-                    if (expr_tag(e) == expr_kind::FAp && expr_fap_fun(e) == get_frame().m_fn &&
-                        fn_body_tag(cont) == fn_body_kind::Ret && !arg_is_irrelevant(fn_body_ret_arg(cont)) &&
-                        arg_var_id(fn_body_ret_arg(cont)) == fn_body_vdecl_var(b)) {
+                    if (fn_body_tag(cont) == fn_body_kind::Ret && expr_tag(e) == expr_kind::FAp &&
+                        !arg_is_irrelevant(fn_body_ret_arg(cont)) &&
+                        arg_var_id(fn_body_ret_arg(cont)) == fn_body_vdecl_var(b) &&
+                        expr_fap_fun(e) == get_frame().m_fn) {
                         // tail recursion! copy argument values to parameter slots and reset `b`
                         array_ref<arg> const & args = expr_fap_args(e);
                         // argument and parameter slots may overlap, so first copy arguments to end of stack
@@ -1495,7 +1535,18 @@ private:
        its parameters: see `Array.uget [◾, &obj, usize, ◾] tobj` etc. */
     value eval_prim(prim_kind k, array_ref<arg> const & args) {
         auto n = [&](size_t i) { return eval_arg(args[i]).m_num; };
+        auto o = [&](size_t i) { return eval_arg(args[i]).m_obj; };
         switch (k) {
+        // All object operands here are borrowed. The runtime handles heap
+        // magnitudes and promotion, and returns an owned arithmetic result.
+        case prim_kind::nat_add: return lean_nat_add(o(0), o(1));
+        case prim_kind::nat_sub: return lean_nat_sub(o(0), o(1));
+        case prim_kind::nat_mul: return lean_nat_mul(o(0), o(1));
+        case prim_kind::nat_dec_eq: return lean_nat_dec_eq(o(0), o(1));
+        case prim_kind::nat_dec_lt: return lean_nat_dec_lt(o(0), o(1));
+        case prim_kind::nat_dec_le: return lean_nat_dec_le(o(0), o(1));
+        case prim_kind::string_dec_eq: return lean_string_dec_eq(o(0), o(1));
+        case prim_kind::array_size: return lean_array_get_size(o(1));
         case prim_kind::usize_add: return lean_usize_add(n(0), n(1));
         case prim_kind::usize_sub: return lean_usize_sub(n(0), n(1));
         case prim_kind::usize_mul: return lean_usize_mul(n(0), n(1));
@@ -1544,6 +1595,18 @@ private:
             return eval_prim(e.m_native.m_prim, args);
         type t = decl_type(e.m_decl);
         if (e.m_native.m_addr) {
+            // Common constructor overrides such as Expr.app consume two
+            // object words. Keep the ordinary frame for reentry and traces.
+            if (args.size() == 2 && !e.m_native.m_boxed && !type_is_scalar(t) &&
+                !type_is_scalar(param_type(decl_params(e.m_decl)[0])) &&
+                !type_is_scalar(param_type(decl_params(e.m_decl)[1]))) {
+                object * a = eval_arg(args[0]).m_obj;
+                object * b = eval_arg(args[1]).m_obj;
+                push_frame(e.m_decl, old_size);
+                r = reinterpret_cast<object *(*)(object *, object *)>(e.m_native.m_addr)(a, b);
+                pop_frame(r, t);
+                return r;
+            }
             object ** args2 = static_cast<object **>(LEAN_ALLOCA(args.size() * sizeof(object *))); // NOLINT
             for (size_t i = 0; i < args.size(); i++) {
                 type t = param_type(decl_params(e.m_decl)[i]);

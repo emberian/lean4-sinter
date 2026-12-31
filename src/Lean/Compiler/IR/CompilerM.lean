@@ -142,15 +142,26 @@ private def exportIREntries (env : Environment) : Array (Name × Array EnvExtens
 def findEnvDecl (env : Environment) (declName : Name) : Option Decl :=
   Compiler.LCNF.findExtEntry? env declMapExt declName findAtSorted? (·.2.find?)
 
+-- A thread can remember positions across short-lived interpreters without
+-- retaining an environment. Always read and check the current declaration.
+@[extern "lean_ir_decl_index_hint"]
+private opaque declIndexHint (decls : @& Array Decl) (declName : @& Name) : USize
+
+private def findImported? (decls : Array Decl) (declName : Name) : Option Decl := do
+  guard (!decls.isEmpty)
+  if let some d := decls[(declIndexHint decls declName).toNat]? then
+    if d.name == declName then return d
+  findAtSorted? decls declName
+
 @[export lean_ir_find_env_decl]
 private def findInterpDecl (env : Environment) (declName : Name) : Option Decl :=
   -- This function is never used in `leanir`, so no need for `findExtEntry?`
   match env.getModuleIdxFor? declName with
   | some modIdx =>
     -- `meta import/import all` and additional server-mode IR
-    findAtSorted? (declMapExt.getModuleIREntries env modIdx) declName <|>
+    findImported? (declMapExt.getModuleIREntries env modIdx) declName <|>
     -- (closure of) `meta def`; will report `.extern`s for other `def`s so needs to come second
-    findAtSorted? (declMapExt.getModuleEntries env modIdx) declName
+    findImported? (declMapExt.getModuleEntries env modIdx) declName
   | none => declMapExt.getState env |>.find? declName
 
 /-- Like ``findInterpDecl env (declName ++ `_boxed)`` but with optimized negative lookup. -/
@@ -165,8 +176,8 @@ private def findInterpDeclBoxed (env : Environment) (declName : Name) : Option D
   -- not a local declaration.
   match env.getModuleIdxFor? declName with
   | some modIdx =>
-    findAtSorted? (declMapExt.getModuleIREntries env modIdx) boxed <|>
-    findAtSorted? (declMapExt.getModuleEntries env modIdx) boxed
+    findImported? (declMapExt.getModuleIREntries env modIdx) boxed <|>
+    findImported? (declMapExt.getModuleEntries env modIdx) boxed
   | none => declMapExt.getState env |>.find? boxed
 
 @[export lean_has_compile_error]
