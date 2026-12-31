@@ -7,12 +7,13 @@ Run `lake +sinter build` to compile supported Lean executables directly from the
 Install `leanprover/lean4:v4.37.1` with elan. In a [Sinter checkout](https://github.com/emberian/sinter), set `LEAN_SRC` to this fork's source directory and adjust the libc++ headers path for your system. Use a new destination directory.
 
 ```sh
-lake build sinterc libsinter_meta_jit
 LEAN_SRC=/path/to/lean4-sinter \
 LIBCXX_HEADERS=/usr/lib/llvm-19/include/c++/v1 \
   bash host/build-lean4-sinter.sh "$HOME/.toolchains/sinter"
 elan toolchain link sinter "$HOME/.toolchains/sinter"
 ```
+
+The installer needs Clang, libc++ headers, a C compiler and GNU binutils. It reuses `sinterc` and `libsinter_meta_jit.so` from `.lake/build` if both exist. Otherwise it builds them in a temporary directory, using `curl` and `sha256sum` to fetch and verify the ELF loader and native library sources from [Trjitt](https://github.com/emberian/trjitt/tree/d4705351543bee11a0c889a69591e6e75f63a284). For an offline installation, set `SINTER_TRJITT_SRC` to a checkout of that revision.
 
 From a Lean project compatible with v4.37.1, run
 
@@ -41,7 +42,7 @@ The IR interpreter counts calls to functions with 1–16 arguments. A hot functi
 
 ## Measured builds on Linux x86-64
 
-The following measurements used unmodified packages, stock v4.37.1 and the `sinter` alias with [Sinter 30b3346](https://github.com/emberian/sinter/commit/30b334619d1d25dcf1c4af0343982299075b9727). Times are elapsed seconds on a shared machine. Each row uses the median of three fresh runs except the single clean `FixedPrefix` comparison.
+The following measurements used unmodified packages, stock v4.37.1 and the `sinter` alias with [Sinter 30b3346](https://github.com/emberian/sinter/commit/30b334619d1d25dcf1c4af0343982299075b9727). Times are elapsed seconds on a shared machine. Each row uses the median of three fresh runs except the two `FixedPrefix` comparisons, each measured once per toolchain.
 
 | Workload | Stock | Sinter |
 |---|---:|---:|
@@ -50,6 +51,7 @@ The following measurements used unmodified packages, stock v4.37.1 and the `sint
 | `tests/meta_jit/Module.lean` with imports built | 3.25 s | 0.57 s |
 | `tests/meta_jit/Rewrite.lean` with imports built | 3.07 s | 0.86 s |
 | `tests/meta_jit/Subset.lean` with imports built | 1.37 s | 0.67 s |
+| [Original 97-check FixedPrefix.lean](https://github.com/emberian/sinter/blob/68137031681278cabb2db3410957f54d79a5f259/Sinter/Runtime/FixedPrefix.lean) with imports built | 114.70 s | 32.86 s |
 | `+Sinter.Runtime.FixedPrefix`, clean build of 40 modules | 148.73 s | 253.24 s |
 
 The `bar` executable shrank from 6,102,432 to 27,976 bytes. Its median peak runtime RSS fell from 8,792 to 2,060 KiB. A separate process trace showed one `sinterc` invocation and no C compiler or linker. The build outputs for the C FFI examples matched the stock binaries byte for byte. All compared Lean modules produced identical `.olean` files.
@@ -62,7 +64,6 @@ These earlier measurements cover individual workloads with worker settlement ena
 
 | Workload | Stock `lean` `v4.37.1` | `sinter` (worker settlement) | Speedup / Memory Delta |
 |---|---:|---:|---|
-| **`Sinter/Runtime/FixedPrefix.lean`** (`97` SSA WF goals) | `90.08 s` | **`1.98 s`** (`97 / 97` hits) | **`45.49×` faster** |
 | **`IndexSweep.lean`** | — | All kernel hits | **`28.46×` faster, `7.46×` lower RSS** |
 | **`Paged.lean`** | — | All kernel hits | **`24.78×` faster, `7.81×` lower RSS** |
 | **`OpenTable.lean`** (2,048-row open `++ tail` conversion) | `1.662 s` | **`0.501 s`** (`12 / 12` `R2=` hits) | **`3.32×` faster**, identical `.olean` SHA-256 |
