@@ -277,7 +277,7 @@ union value {
     }
 
     static value from_float32(float f) {
-        value v;
+        value v(uint64(0));
         v.m_float32 = f;
         return v;
     }
@@ -545,8 +545,8 @@ static uint64 sinter_call(void * target, value const * args) {
     return call_sinter_raw(target, args, std::make_index_sequence<N>{});
 }
 
-// The provider's import table holds Lean objects, while its arena owns only
-// executable pages. Retire the former before unmapping a region. An interpreter
+// Retire the provider's IR table before unmapping a region. Its executable
+// pages and literal copies have independent lifetimes. An interpreter
 // in another environment can still be executing code from the same arena.
 struct sinter_meta_api_v3 {
     sinter_meta_api_v2 pair;
@@ -758,7 +758,10 @@ struct sinter_dispatch {
     }
 
     entry * lookup(decl const & d) {
-        if (decl_params(d).size() == 0 || decl_params(d).size() > 16) return nullptr;
+        auto arity = decl_params(d).size();
+        // Constant loads alone should not start discovery or inflate the
+        // shared work counter on short imports. Hot callers link them too.
+        if (arity > 16 || (!arity && m_automatic)) return nullptr;
         if (!lean_is_persistent(d.raw())) return local(d);
         if (!m_shared) m_shared = g_sinter_thread.acquire();
         return g_sinter_thread.lookup(*m_shared, d);
@@ -1097,21 +1100,26 @@ private:
         auto const & ps = decl_params(d);
         if (e.m_raw) {
             static constexpr uint64 (*calls[])(void *, value const *) = {
-                nullptr, sinter_call<1>, sinter_call<2>, sinter_call<3>, sinter_call<4>,
+                sinter_call<0>, sinter_call<1>, sinter_call<2>, sinter_call<3>, sinter_call<4>,
                 sinter_call<5>, sinter_call<6>, sinter_call<7>, sinter_call<8>,
                 sinter_call<9>, sinter_call<10>, sinter_call<11>, sinter_call<12>,
                 sinter_call<13>, sinter_call<14>, sinter_call<15>, sinter_call<16>
             };
-            uint64 bits = calls[ps.size()](e.m_raw, m_arg_stack.data() + get_frame().m_arg_bp);
+            auto * inputs = ps.size() ? m_arg_stack.data() + get_frame().m_arg_bp : nullptr;
+            uint64 bits = calls[ps.size()](e.m_raw, inputs);
+            if (decl_type(d) == type::Float) return value::from_float(std::bit_cast<double>(bits));
+            if (decl_type(d) == type::Float32)
+                return value::from_float32(std::bit_cast<float>(static_cast<uint32>(bits)));
             return type_is_scalar(decl_type(d)) ? value(bits) : value(reinterpret_cast<object *>(bits));
         }
         // Compatibility with providers that implement only the v1 boxed API.
         object * args[16];
         for (size_t i = 0; i < ps.size(); ++i) {
             args[i] = box_t(m_arg_stack[get_frame().m_arg_bp + i], param_type(ps[i]));
-            if (param_borrow(ps[i])) inc(args[i]);
+            if (param_borrow(ps[i]) && !type_is_scalar(param_type(ps[i]))) inc(args[i]);
         }
-        object * o = curry(target, ps.size(), args);
+        object * o = ps.size() ? curry(target, ps.size(), args)
+                               : reinterpret_cast<object *(*)()>(target)();
         type t = decl_type(d);
         if (!type_is_scalar(t)) return o;
         value r = unbox_t(o, t);
@@ -1734,6 +1742,14 @@ extern "C" object * lean_decl_get_sorry_dep(object * env, object * n);
 
 optional<name> get_sorry_dep(elab_environment const & env, name const & n) {
     return option_ref<name>(lean_decl_get_sorry_dep(env.to_obj_arg(), n.to_obj_arg())).get();
+}
+
+// The JIT can borrow initialized globals just like load(). Do not expose
+// interpreter-local constant cache entries or execute initializers while
+// compiling a caller, which can happen under the shared provider lock.
+extern "C" LEAN_EXPORT b_lean_obj_res lean_sinter_meta_init_global(b_obj_arg fn) {
+    auto it = g_init_globals->find(TO_REF(name, fn));
+    return it == g_init_globals->end() ? nullptr : it->second;
 }
 
 extern "C" LEAN_EXPORT obj_res lean_sinter_meta_signature(obj_arg fn) {
