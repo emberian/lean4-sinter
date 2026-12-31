@@ -419,7 +419,9 @@ enum class prim_kind : uint8_t {
     uint64_add, uint64_sub, uint64_mul, uint64_div, uint64_mod, uint64_land, uint64_lor, uint64_xor,
     uint64_shift_left, uint64_shift_right, uint64_dec_eq, uint64_dec_lt, uint64_dec_le,
     uint64_to_usize,
-    array_uget, array_uget_borrowed, array_uset, array_usize, array_size
+    array_uget, array_uget_borrowed, array_uset, array_usize, array_size,
+    array_fget, array_fget_borrowed, array_get, array_get_borrowed,
+    int_dec_eq, int_dec_lt, int_dec_le, int_add, int_sub, int_mul
 };
 
 static constexpr struct { char const * m_prefix; char const * m_fn; prim_kind m_kind; } g_prims[] = {
@@ -432,6 +434,16 @@ static constexpr struct { char const * m_prefix; char const * m_fn; prim_kind m_
     {"Nat", "decLe", prim_kind::nat_dec_le},
     {"String", "decEq", prim_kind::string_dec_eq},
     {"Array", "size", prim_kind::array_size},
+    {"Array", "getInternal", prim_kind::array_fget},
+    {"Array", "getInternalBorrowed", prim_kind::array_fget_borrowed},
+    {"Array", "get!Internal", prim_kind::array_get},
+    {"Array", "get!InternalBorrowed", prim_kind::array_get_borrowed},
+    {"Int", "decEq", prim_kind::int_dec_eq},
+    {"Int", "decLt", prim_kind::int_dec_lt},
+    {"Int", "decLe", prim_kind::int_dec_le},
+    {"Int", "add", prim_kind::int_add},
+    {"Int", "sub", prim_kind::int_sub},
+    {"Int", "mul", prim_kind::int_mul},
     {"USize", "add", prim_kind::usize_add},
     {"USize", "sub", prim_kind::usize_sub},
     {"USize", "mul", prim_kind::usize_mul},
@@ -602,11 +614,13 @@ extern "C" LEAN_EXPORT void lean_register_sinter_meta_v3(sinter_meta_api_v3 cons
 
 struct sinter_meta_cache {
     static constexpr unsigned direct = 4, transitive = 24, sustained = 1024;
-    enum : unsigned { compiling = sustained + 1, declined, retry, ready, legacy };
+    static constexpr unsigned max_frame = 256, max_threshold = max_frame * max_frame;
+    enum : unsigned { compiling = max_threshold + 1, declined, retry, ready, legacy };
     struct entry {
         object * m_key;
         bool m_shared;
         bool m_scalar;
+        unsigned m_broad_threshold = sustained;
         std::atomic<unsigned> m_state{0};
         void * m_addr = nullptr;
         void * m_raw = nullptr;
@@ -616,6 +630,10 @@ struct sinter_meta_cache {
                 inc(m_key);
             } else {
                 auto const & ps = decl_params(d);
+                // Large frames often come from branching generated helpers.
+                // Give the allocator and replay work time to pay for itself.
+                unsigned slots = std::min<size_t>(decl_max_var(d).get_small_value(), max_frame);
+                m_broad_threshold = std::max(sustained, slots * slots);
                 m_scalar = ps.size() && std::all_of(ps.begin(), ps.end(), [](auto const & p) {
                     return type_is_scalar(param_type(p));
                 });
@@ -826,7 +844,7 @@ struct sinter_dispatch {
         // each. Wait for sustained use before compiling their object code,
         // even if another worker has already started the provider.
         if (e.m_shared && !m_override && !e.m_scalar && m_shared->m_broad.load(std::memory_order_relaxed))
-            threshold = cache::sustained;
+            threshold = e.m_broad_threshold;
         auto state = e.m_state.load(std::memory_order_acquire);
         while (state < cache::compiling || state == cache::retry) {
             auto next = state + 1 >= threshold ? cache::compiling : state + 1;
@@ -951,6 +969,15 @@ private:
         return arg_is_irrelevant(a) ? box(0) : var(arg_var_id(a));
     }
 
+    // Reserve the entire window before reading sources. The caller frame
+    // remains current, and no reference into the vector spans its growth.
+    void push_args(array_ref<arg> const & args) {
+        auto base = m_arg_stack.size();
+        m_arg_stack.resize(base + args.size());
+        for (size_t i = 0; i < args.size(); ++i)
+            m_arg_stack[base + i] = eval_arg(args[i]);
+    }
+
     /** \brief Allocate constructor object with given tag and arguments */
     object * alloc_ctor(ctor_info const & i, array_ref<arg> const & args) {
         size_t tag = ctor_info_tag(i).get_small_value();
@@ -985,7 +1012,7 @@ private:
         return cls;
     }
 
-    value eval_expr(expr const & e, type t) {
+    value eval_other_expr(expr const & e, type t) {
         switch (expr_tag(e)) {
             case expr_kind::Ctor:
                 return value { alloc_ctor(expr_ctor_info(e), expr_ctor_args(e)) };
@@ -1018,8 +1045,9 @@ private:
                     return o;
                 }
             }
-            case expr_kind::Proj: // object field access
-                return cnstr_get(var(expr_proj_obj(e)).m_obj, expr_proj_idx(e).get_small_value());
+            case expr_kind::Proj:
+            case expr_kind::FAp:
+                lean_unreachable(); // handled by eval_body
             case expr_kind::UProj: // USize field access
                 return cnstr_get_usize(var(expr_uproj_obj(e)).m_obj, expr_uproj_idx(e).get_small_value());
             case expr_kind::SProj: { // other unboxed field access
@@ -1044,14 +1072,6 @@ private:
                         break;
                 }
                 throw exception("invalid instruction");
-            }
-            case expr_kind::FAp: { // satured ("full") application of top-level function
-                if (expr_fap_args(e).size()) {
-                    return call(expr_fap_fun(e), expr_fap_args(e));
-                } else {
-                    // nullary function ("constant")
-                    return load(expr_fap_fun(e), t);
-                }
             }
             case expr_kind::PAp: { // unsatured (partial) application of top-level function
                 const symbol_cache_entry& sym = lookup_symbol(expr_pap_fun(e));
@@ -1205,13 +1225,9 @@ private:
                         array_ref<arg> const & args = expr_fap_args(e);
                         // argument and parameter slots may overlap, so first copy arguments to end of stack
                         size_t old_size = m_arg_stack.size();
-                        for (const auto & arg : args) {
-                            m_arg_stack.push_back(eval_arg(arg));
-                        }
-                        // now copy to parameter slots
-                        for (size_t i = 0; i < args.size(); i++) {
-                            m_arg_stack[get_frame().m_arg_bp + i] = m_arg_stack[old_size + i];
-                        }
+                        push_args(args);
+                        std::copy_n(m_arg_stack.begin() + old_size, args.size(),
+                                    m_arg_stack.begin() + get_frame().m_arg_bp);
                         m_arg_stack.resize(old_size);
                         b = b0;
                         check_system();
@@ -1221,9 +1237,23 @@ private:
                         }
                         break;
                     }
-                    value v = eval_expr(fn_body_vdecl_expr(b), fn_body_vdecl_type(b));
-                    // NOTE: `var` must be called *after* `eval_expr` because the stack may get resized and invalidate
-                    // the pointer
+                    // Keep frequent field projections and direct calls in
+                    // the dispatch loop. Closure applications need their own
+                    // stack frame for the temporary argument vector.
+                    type t = fn_body_vdecl_type(b);
+                    value v;
+                    switch (expr_tag(e)) {
+                    case expr_kind::Proj:
+                        v = cnstr_get(var(expr_proj_obj(e)).m_obj, expr_proj_idx(e).get_small_value());
+                        break;
+                    case expr_kind::FAp:
+                        v = expr_fap_args(e).size() ? call(expr_fap_fun(e), expr_fap_args(e))
+                                                   : load(expr_fap_fun(e), t);
+                        break;
+                    default:
+                        v = eval_other_expr(e, t);
+                    }
+                    // Evaluate the destination only after a possible stack resize.
                     var(fn_body_vdecl_var(b)) = v;
                     DEBUG_CODE(lean_trace(*g_interpreter_step,
                                           tout() << std::string(m_call_stack.size(), ' ') << "=> x_";
@@ -1546,7 +1576,19 @@ private:
         case prim_kind::nat_dec_lt: return lean_nat_dec_lt(o(0), o(1));
         case prim_kind::nat_dec_le: return lean_nat_dec_le(o(0), o(1));
         case prim_kind::string_dec_eq: return lean_string_dec_eq(o(0), o(1));
+        case prim_kind::int_dec_eq: return lean_int_dec_eq(o(0), o(1));
+        case prim_kind::int_dec_lt: return lean_int_dec_lt(o(0), o(1));
+        case prim_kind::int_dec_le: return lean_int_dec_le(o(0), o(1));
+        case prim_kind::int_add: return lean_int_add(o(0), o(1));
+        case prim_kind::int_sub: return lean_int_sub(o(0), o(1));
+        case prim_kind::int_mul: return lean_int_mul(o(0), o(1));
         case prim_kind::array_size: return lean_array_get_size(o(1));
+        // Argument zero is the erased element type. Only get! variants
+        // take an Inhabited default before the array and Nat index.
+        case prim_kind::array_fget: return lean_array_fget(o(1), o(2));
+        case prim_kind::array_fget_borrowed: return lean_array_fget_borrowed(o(1), o(2));
+        case prim_kind::array_get: return lean_array_get(o(1), o(2), o(3));
+        case prim_kind::array_get_borrowed: return lean_array_get_borrowed(o(1), o(2), o(3));
         case prim_kind::usize_add: return lean_usize_add(n(0), n(1));
         case prim_kind::usize_sub: return lean_usize_sub(n(0), n(1));
         case prim_kind::usize_mul: return lean_usize_mul(n(0), n(1));
@@ -1641,10 +1683,7 @@ private:
                                           << "For declarations from `Init`, `Std`, or `Lean`, you need to set `supportInterpreter := true` "
                                           << "in the relevant `lean_exe` statement in your `lakefile.lean`.");
             }
-            // evaluate args in old stack frame
-            for (const auto & arg : args) {
-                m_arg_stack.push_back(eval_arg(arg));
-            }
+            push_args(args);
             push_frame(e.m_decl, old_size);
             r = eval_decl_body(e.m_decl, &e);
         }
@@ -1656,9 +1695,10 @@ private:
     object * stub_m(object ** args) {
         decl d(args[2]);
         size_t old_size = m_arg_stack.size();
-        for (size_t i = 0; i < decl_params(d).size(); i++) {
-            m_arg_stack.push_back(args[3 + i]);
-        }
+        size_t count = decl_params(d).size();
+        m_arg_stack.resize(old_size + count);
+        for (size_t i = 0; i < count; ++i)
+            m_arg_stack[old_size + i] = args[3 + i];
         push_frame(d, old_size);
         object * r = eval_decl_body(d).m_obj;
         pop_frame(r, type::TObject);
