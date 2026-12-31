@@ -336,7 +336,10 @@ mutual
     -- A failed matcher reduction may already have normalized this major. Repeating that
     -- work at each enclosing recursor can be exponential. Local definitions and types
     -- can hide metavariables even when the major itself contains none.
-    if !major.hasExprMVar && (!major.hasFVar || (← getLCtx).all fun d => !d.hasExprMVar) then
+    -- Reducing an open decision can advance the fresh name generator, which
+    -- affects the proof term serialized in the private olean.
+    if !major.hasExprMVar && (!major.hasFVar ||
+        (!major.isAppOf ``Decidable.decide && (← getLCtx).all fun d => !d.hasExprMVar)) then
       let ctx ← read
       if !ctx.trackZetaDelta && ctx.customCanUnfoldPredicate?.isNone && !(← isDiagnosticsEnabled) then
         return none
