@@ -1602,32 +1602,86 @@ public def Module.linkInfoExportFacetConfig : ModuleFacetConfig linkInfoExportFa
 public def Module.linkInfoNoExportFacetConfig : ModuleFacetConfig linkInfoNoExportFacet :=
   mkFacetJobConfig (buildable := false) <| recComputeModuleLinkInfo (shouldExport := false)
 
-/--
-Recursively build the shared library of a module
-(e.g., for `--load-dynlib` or `--plugin`).
--/
+private def Module.sinterWorker? (mod : Module) : FetchM (Option FilePath) := do
+  unless Platform.isLinux && Platform.target.startsWith "x86_64" &&
+      (← IO.getEnv "LAKE_SINTER_BACKEND") != some "off" do return none
+  let #[facet] := mod.nativeFacets true | return none
+  unless facet.name == Module.oExportFacet && mod.backend != .llvm &&
+      mod.lib.moreLinkObjs.isEmpty && mod.lib.moreLinkLibs.isEmpty && mod.pkg.externLibs.isEmpty &&
+      mod.linkArgs.isEmpty && mod.weakLinkArgs.isEmpty && mod.weakLeancArgs.isEmpty &&
+      mod.pkg.moreLeancArgs.isEmpty && mod.lib.config.moreLeancArgs.isEmpty do return none
+  let root ← getLeanSysroot
+  let worker := match ← IO.getEnv "LEAN_SINTER_WORKER" with
+    | some path => FilePath.mk path
+    | none => root / "providers" / "bin" / "sinterc"
+  if worker.isAbsolute && (← worker.pathExists) then return some worker
+  return none
+
+private def Module.trySinterDynlib (mod : Module) (worker : FilePath)
+    (arts : ModuleOutputArtifacts) (deps : Array Dynlib) : JobM (Option Dynlib) := do
+  let some abi := arts.c? | return none
+  let inputs ← if arts.isModule then do
+      let some sig := arts.irSig? | return none
+      let some ir := arts.ir? | return none
+      pure #[sig, ir]
+    else pure #[arts.olean]
+  let root ← getLeanSysroot
+  let runtime := root / "providers" / "sinter_plugin.o"
+  let .ok hash ← (computeFileHash worker).toBaseIO | return none
+  addLeanTrace
+  addPlatformTrace
+  addPureTrace ("sinterc compile-ir --plugin", mod.dynlibName)
+  addTrace (.ofHash hash worker.toString)
+  if ← runtime.pathExists then addTrace (← fetchFileTrace runtime)
+  addTrace abi.trace
+  for input in inputs do addTrace input.trace
+  let file := mod.dynlibFile
+  let lib : Dynlib := {name := mod.dynlibName, path := file, plugin := true, deps}
+  let saved ← readTraceFile (file.addExtension "trace")
+  if ← saved.replayIfUpToDate file (← getTrace) then
+    setTrace (← fetchFileTrace file)
+    return some lib
+  if ← getNoBuild then return none
+  IO.FS.withTempDir fun dir => do
+    let tmp := dir / "plugin.so"
+    let args := #["compile-ir", "--plugin", mod.dynlibName, mkPackageSymbolPrefix mod.pkg.id?,
+      "--sysroot", root.toString, "--abi", abi.path.toString, "-o", tmp.toString] ++
+      inputs.map (·.path.toString)
+    let result ← (IO.Process.output {cmd := worker.toString, args}).toBaseIO
+    unless (result.toOption.any (·.exitCode == 0)) && (← tmp.pathExists) do
+      let msg := match result with
+        | .ok out => s!"exit {out.exitCode} {out.stderr.trimAscii}"
+        | .error e => toString e
+      logVerbose s!"{mod.name}: sinterc compile-ir ({msg}), falling back to leanc"
+      return none
+    let art ← buildArtifactUnlessUpToDate file (ext := sharedLibExt) (restore := true) do
+      logVerbose s!"{worker} compile-ir --plugin {mod.dynlibName} -o {file}"
+      createParentDirs file
+      copyFile tmp file
+    return some {lib with path := art.path}
+
+/-- Recursively build the shared library of a module for `--load-dynlib` or `--plugin`. -/
 def Module.recBuildDynlib (mod : Module) : FetchM (Job Dynlib) :=
   withRegisterJob s!"{mod.name}:dynlib" <| withCurrPackage mod.pkg do
-  /-
-  Fetch the module's object files.
-
-  NOTE: The `moreLinkObjs` of the module's library are not included
-  here because they would then be linked to the dynlib of each module of the library.
-  On Windows, were module dynlibs must be linked with those of their imports, this would
-  result in duplicate symbols when one library module imports another of the same library.
-  -/
-  let objJobs ← (mod.nativeFacets true).mapM (·.fetch mod)
-  -- Fetch dependencies' dynlibs
-  let libJobs ← id do
-    let imps ← (← mod.imports.fetch).await
-    let libJobs ← mod.fetchImportLibs imps true true
-    let libJobs ← mod.lib.moreLinkLibs.foldlM
-      (·.push <$> ·.fetchIn mod.pkg) libJobs
-    let libJobs ← mod.pkg.externLibs.foldlM
-      (·.push <$> ·.dynlib.fetch) libJobs
-    return libJobs
-  buildLeanSharedLib mod.dynlibName mod.dynlibFile objJobs libJobs
-    mod.weakLinkArgs mod.linkArgs (plugin := true)
+  let imps ← (← mod.imports.fetch).await
+  let libJobs ← mod.fetchImportLibs imps true true
+  let libJobs ← mod.lib.moreLinkLibs.foldlM (·.push <$> ·.fetchIn mod.pkg) libJobs
+  let libJobs ← mod.pkg.externLibs.foldlM (·.push <$> ·.dynlib.fetch) libJobs
+  -- Keep native facet fetches inside the fallback. Fetching them starts C compilation.
+  let fallback : FetchM (Job Dynlib) := do
+    -- Library-wide moreLinkObjs would duplicate symbols across module dynlibs on Windows.
+    let objJobs ← (mod.nativeFacets true).mapM (·.fetch mod)
+    buildLeanSharedLib mod.dynlibName mod.dynlibFile objJobs libJobs
+      mod.weakLinkArgs mod.linkArgs (plugin := true)
+  let some worker ← mod.sinterWorker? | return ← fallback
+  let irJob ← mod.irArts.fetch
+  let depsJob := Job.collectArray libJobs "linkLibs"
+  irJob.bindM (sync := true) fun arts =>
+  depsJob.bindM fun deps => do
+    if let some lib ← mod.trySinterDynlib worker arts deps then
+      return .ofTask <| .pure <| .ok lib {trace := ← getTrace}
+    newTrace
+    fallback
 
 /-- The `ModuleFacetConfig` for the builtin `dynlibFacet`. -/
 public def Module.dynlibFacetConfig : ModuleFacetConfig dynlibFacet :=

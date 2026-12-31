@@ -69,3 +69,86 @@ LEAN
 test_run -R build interpreted
 test_cmd_out 'Hello, world!' .lake/build/bin/interpreted
 test_exp "$(wc -l < attempts)" -eq 4
+
+# Exercise the installed native worker when testing a Sinter toolchain.
+unset LEAN_SINTER_WORKER
+sysroot=$("$LAKE" env lean --print-prefix)
+[[ -x $sysroot/providers/bin/sinterc && $(uname -m) == x86_64 ]] || exit 0
+mkdir plugins
+cd plugins
+cat > lakefile.toml <<'TOML'
+name = "plugins"
+precompileModules = true
+defaultTargets = ["Direct"]
+[[lean_lib]]
+name = "Direct"
+[[lean_lib]]
+name = "Foreign"
+TOML
+mkdir Direct
+cat > Direct/Math.lean <<'LEAN'
+module
+/-! Check raw and owning entries in a split IR file. -/
+public def bump (x : UInt32) : UInt32 := x + 2
+public def double (x : Nat) : Nat := x + x
+LEAN
+cat > Direct.lean <<'LEAN'
+import Direct.Math
+/-! Force automatic precompilation and exercise native imports. -/
+#eval bump 40
+def shift (x : UInt64) : UInt64 := x + 1
+LEAN
+cat > Use.lean <<'LEAN'
+/-! Use only native exports. No imported IR is available to the interpreter. -/
+@[extern "lp_plugins_bump"] opaque bump (x : UInt32) : UInt32
+@[extern "lp_plugins_shift"] opaque shift (x : UInt64) : UInt64
+@[extern "lp_plugins_double"] opaque double (x : @& Nat) : Nat
+#eval (bump 40, shift 41, double 21, double (2^70))
+LEAN
+cat > Foreign.lean <<'LEAN'
+/-! A runtime C extern must use the ordinary compiler. -/
+@[extern "lean_nat_big_add"] opaque bigAdd (x y : @& Nat) : Nat
+LEAN
+cat > UseForeign.lean <<'LEAN'
+import Foreign
+/-! Exercise the fallback library on boxed large integers. -/
+#eval bigAdd (2^70) 1
+LEAN
+cat > count-cc <<'SH'
+#!/usr/bin/env bash
+echo "$*" >> "$CC_LOG"
+unset LEAN_CC
+exec "$REAL_CC" "$@"
+SH
+chmod +x count-cc
+export CC_LOG="$PWD/cc.log" REAL_CC="$sysroot/bin/leanc" LEAN_CC="$PWD/count-cc"
+: > cc.log
+lake_out -v build
+grep -q 'compile-ir --plugin' produced.out
+test_run build +Direct:dynlib
+test_exp ! -s cc.log
+test_exp -z "$(find .lake/build -name '*.c.o*' -print)"
+test_run build +Direct:dynlib --no-build
+math=$(find .lake/build -name '*Direct_Math.so')
+direct=$(find .lake/build -name '*Direct.so')
+test_exp -s "$math"
+test_exp -s "$direct"
+nm -D --defined-only "$math" > symbols
+grep -Eq ' T initialize_.*Direct_Math$' symbols
+grep -Eq ' T l(p_[[:alnum:]_]+)?_bump$' symbols
+grep -Eq ' T l(p_[[:alnum:]_]+)?_bump___boxed$' symbols
+echo '{"name":"Use","package":"plugins","isModule":false,"importArts":{},"dynlibs":[],"plugins":[],"options":{}}' > Use.setup.json
+run_loaded() {
+  LEAN_PATH=.lake/build/lib/lean "$sysroot/bin/lean" --load-dynlib="$math" --load-dynlib="$direct" --setup Use.setup.json Use.lean
+}
+run_loaded > direct.out
+grep -Fq '(42, 42, 42, 2361183241434822606848)' direct.out
+lake_out -v build +Foreign:dynlib
+grep -q 'falling back to leanc' produced.out
+grep -q 'Foreign.c' cc.log
+foreign=$(find .lake/build -name '*Foreign.so')
+LEAN_PATH=.lake/build/lib/lean test_cmd_out 1180591620717411303425 "$sysroot/bin/lean" --load-dynlib="$foreign" UseForeign.lean
+LAKE_SINTER_BACKEND=off test_run build +Direct:dynlib
+grep -q 'Math.c' cc.log
+run_loaded > stock.out
+test_cmd diff -u stock.out direct.out
