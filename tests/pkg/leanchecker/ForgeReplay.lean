@@ -36,9 +36,30 @@ def main (args : List String) : IO Unit := do
   emit `BadLevel [proof `badLevel (mkConst ``Eq.refl [.param `undeclared])]
   emit `BadOpaque [opaqueNat `badOpaque (mkConst ``Bool.true)]
   emit `SelfOpaque [opaqueNat `selfOpaque (mkConst `selfOpaque)]
+  let defNat (name : Name) (value : Expr) := Declaration.defnDecl {
+    name, levelParams := [], type := nat, value, hints := .abbrev, safety := .safe }
+  emit `BadDef [defNat `badDef (mkConst ``Bool.true)]
+  emit `DefCycle [defNat `cycleX (mkConst `cycleY), defNat `cycleY (mkConst `cycleX)]
+  emit `BadHeader [.thmDecl { name := `badHeader, levelParams := [], type := zero, value := zero }]
+  emit `DuplicateLevel [.thmDecl {
+    name := `duplicateLevel, levelParams := [`u, `u],
+    type := mkConst ``True, value := mkConst ``True.intro }]
+  -- Modify only the stored kernel output, leaving the inductive input valid.
+  emit `GoodInduct [.inductDecl [] 0 [{
+    name := `ReplayUnit, type := mkSort .one,
+    ctors := [{ name := `ReplayUnit.mk, type := mkConst `ReplayUnit }] }] false]
+  let (data, _) ← readModuleData (System.FilePath.mk dir / "GoodInduct.olean")
+  for mod in [`BadCtor, `BadRec] do
+    let constants := data.constants.map fun ci => match ci with
+      | .ctorInfo v => if mod == `BadCtor then .ctorInfo { v with cidx := 1 } else ci
+      | .recInfo v => if mod == `BadRec then .recInfo { v with rules := [] } else ci
+      | _ => ci
+    saveModuleDataParts mod #[(System.FilePath.mk dir / s!"{mod}.olean",
+      { data with constants, constTrie? := none })]
   -- Force the earlier body to be visited before the invalid theorem header.
   emit `TwoErrors [proof `earlier (mkConst ``Bool.true),
     .thmDecl { name := `later, levelParams := [], type := mkConst ``Nat, value := mkConst `earlier }]
   let many := (List.range 1024).map fun i => proof (.num `valid i) (mkConst ``True.intro)
-  emit `GoodBodies <| many ++ [proof `baseProof (mkConst ``True.intro), proof `useProof (mkConst `baseProof),
+  emit `GoodBodies <| many ++ [defNat `three (mkRawNatLit 3), defNat `aliasThree (mkConst `three),
+    proof `baseProof (mkConst ``True.intro), proof `useProof (mkConst `baseProof),
     opaqueNat `baseNat (mkRawNatLit 3), opaqueNat `useNat (mkConst `baseNat)]

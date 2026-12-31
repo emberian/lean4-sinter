@@ -4,16 +4,26 @@ Released under Apache 2.0 license as described in the file LICENSE.
 
 Author: Leonardo de Moura
 */
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <iterator>
 #include <utility>
 #include <vector>
 #include <limits>
 #include <mutex>
 #include <unordered_map>
+#include "runtime/flet.h"
 #include "runtime/sstream.h"
 #include "runtime/thread.h"
 #include "runtime/sharecommon.h"
 #include "util/io.h"
 #include "kernel/environment.h"
+#include "kernel/ptr_pair_set.h"
 #include "kernel/kernel_exception.h"
 #include "kernel/type_checker.h"
 #include "kernel/quot.h"
@@ -73,7 +83,26 @@ void environment::mark_quot_initialized() {
     m_obj = lean_environment_mark_quot_init(m_obj);
 }
 
+#ifdef LEAN_MULTI_THREAD
+// Replay workers see a single chain of checked extensions. Only cache
+// successful lookups on the exact assigned snapshot, never a nested environment.
+struct replay_lookups {
+    object * snapshot = nullptr;
+    optional<constant_info> entries[8192];
+};
+static thread_local replay_lookups * g_replay_lookups = nullptr;
+#endif
+
 optional<constant_info> environment::find(name const & n) const {
+#ifdef LEAN_MULTI_THREAD
+    if (auto * cache = g_replay_lookups; cache && cache->snapshot == raw()) {
+        auto & slot = cache->entries[n.hash() % std::size(cache->entries)];
+        if (slot && slot->get_name() == n) return slot;
+        auto info = to_optional<constant_info>(lean_environment_find(to_obj_arg(), n.to_obj_arg()));
+        if (info) slot = info;
+        return info;
+    }
+#endif
     return to_optional<constant_info>(lean_environment_find(to_obj_arg(), n.to_obj_arg()));
 }
 
@@ -407,6 +436,472 @@ extern "C" LEAN_EXPORT object * lean_add_decl_without_checking(object * env, obj
     return catch_kernel_exceptions<environment>([&]() {
             return environment(env).add(declaration(decl, true), false);
         });
+}
+
+#ifdef LEAN_MULTI_THREAD
+namespace {
+// A failed fast path requests ordinary, deterministic replay. Never propagate
+// exceptions across the C ABI, or leave readers of a compacted region behind.
+struct retry_replay {};
+static void require_replay(bool ok) { if (!ok) throw retry_replay{}; }
+
+template<class F>
+void replay_workers(size_t count, F const & f) {
+    std::atomic<bool> failed{false};
+    std::vector<std::unique_ptr<lthread>> workers;
+    workers.reserve(count);
+    auto run = [&](size_t i) {
+        try {
+            scope_max_heartbeat hb(0);
+            scope_max_rec_depth depth(0);
+            scope_cancel_tk tk(nullptr);
+            f(i);
+        } catch (...) {
+            failed = true;
+        }
+    };
+    try {
+        for (size_t i = 1; i < count; ++i)
+            workers.emplace_back(new lthread([&, i] { run(i); }));
+    } catch (...) {
+        failed = true;
+    }
+    // Even on partial startup, a waiting worker needs its publisher.
+    if (!workers.empty() || !failed) run(0);
+    for (auto & w : workers) w->join();
+    require_replay(!failed);
+}
+
+using index_t = uint32_t;
+constexpr index_t absent = UINT32_MAX;
+using indices = std::vector<index_t>;
+using constants = std::vector<constant_info>;
+
+// Walk ImportedTree and its single-module ConstTrie subtrees. Forcing the
+// merged nodes preserves finalizeImport's choice among duplicate entries.
+static void collect_constants(object * t, bool imported, constants & out) {
+    auto tag = obj_tag(t);
+    if (imported && tag == 0)
+        return collect_constants(cnstr_get(t, 1), false, out);
+    object * entry = cnstr_get(t, 1);
+    if (imported)
+        entry = is_scalar(entry) ? nullptr : cnstr_get(cnstr_get(entry, 0), 0);
+    else if (tag == 1)
+        entry = nullptr;
+    if (entry) {
+        constant_info ci(entry, true);
+        require_replay(name::eq(cnstr_get(t, 0), ci.get_name().raw()));
+        if (!ci.is_unsafe() && !(ci.is_definition() &&
+                ci.to_definition_val().get_safety() == definition_safety::partial))
+            out.emplace_back(std::move(ci));
+    }
+    if (!imported && tag == 0) return;
+    object * cs = cnstr_get(t, imported || tag == 2 ? 2 : 1);
+    if (imported && tag == 2) cs = lean_thunk_get(cs);
+    for (size_t i = 0; i < lean_array_size(cs); ++i)
+        collect_constants(lean_array_cptr(cs)[i], imported, out);
+}
+
+class replay_graph {
+    struct slot { object * key = nullptr; index_t idx; };
+    std::vector<slot> table;
+    indices owner;
+    std::vector<size_t> offsets;
+    indices children;
+
+    size_t bucket(name const & n) const {
+        size_t i = n.hash() & (table.size() - 1);
+        while (table[i].key && !name::eq(table[i].key, n.raw()))
+            i = (i + 1) & (table.size() - 1);
+        return i;
+    }
+
+    index_t lookup(name const & n) const {
+        auto const & s = table[bucket(n)];
+        return s.key ? s.idx : absent;
+    }
+
+    index_t inductive(name const & n) const {
+        auto i = lookup(n);
+        require_replay(i != absent && decls[i].is_inductive());
+        return i;
+    }
+
+    // All outputs of a mutual block become available at the same time.
+    index_t producer(index_t i) const {
+        auto const & ci = decls[i];
+        if (ci.is_quot()) {
+            auto q = lookup("Quot");
+            require_replay(q != absent && decls[q].is_quot() && quot_is_decl(ci.get_name()));
+            return q;
+        }
+        if (ci.is_constructor()) {
+            i = inductive(ci.to_constructor_val().get_induct());
+        } else if (ci.is_recursor()) {
+            auto const & all = ci.to_recursor_val().get_all();
+            require_replay(!empty(all));
+            i = inductive(head(all));
+        }
+        if (!decls[i].is_inductive()) return i;
+        auto const & all = decls[i].to_inductive_val().get_all();
+        require_replay(!empty(all) && std::find(all.begin(), all.end(), decls[i].get_name()) != all.end());
+        auto root = inductive(head(all));
+        require_replay(decls[root].to_inductive_val().get_all() == all);
+        return root;
+    }
+
+    // Reuse the common case of for_each's visited set across declarations.
+    // Collisions use a full set, so even highly shared terms take linear work.
+    struct scanner {
+        struct visit { object * ptr; index_t decl = absent; };
+        visit hot[4096];
+        indices seen;
+        indices deps;
+        explicit scanner(size_t n) : seen(n, absent) {}
+
+        template<class F>
+        void walk(expr const & e, index_t i, ptr_pair_set & overflow, F const & use) {
+            if (is_const(e)) return use(const_name(e));
+            if (e.kind() <= expr_kind::Sort) return;
+            auto & v = hot[(reinterpret_cast<uintptr_t>(e.raw()) >> 3) % std::size(hot)];
+            if (v.decl == i) {
+                if (v.ptr == e.raw() || !overflow.insert(e.raw(), 0)) return;
+            } else {
+                v = {e.raw(), i};
+            }
+            auto visit = [&](expr const & part) { walk(part, i, overflow, use); };
+            switch (e.kind()) {
+            case expr_kind::App: visit(app_fn(e)); visit(app_arg(e)); break;
+            case expr_kind::Lambda: case expr_kind::Pi:
+                visit(binding_domain(e)); visit(binding_body(e)); break;
+            case expr_kind::Let: visit(let_type(e)); visit(let_value(e)); visit(let_body(e)); break;
+            case expr_kind::MData: visit(mdata_expr(e)); break;
+            case expr_kind::Proj: use(proj_sname(e)); visit(proj_expr(e)); break;
+            case expr_kind::Lit:
+                if (is_string_lit(e)) {
+                    use(name{"String", "ofList"});
+                    use(name{"Char", "ofNat"});
+                }
+                break;
+            default: throw retry_replay{};
+            }
+        }
+    };
+
+    void scan(index_t i, scanner & s) const {
+        auto const & ci = decls[i];
+        s.deps.clear();
+        auto use = [&](name const & n) {
+            auto j = lookup(n);
+            if (j == absent) return;
+            j = owner[j];
+            if (s.seen[j] == i || (j == owner[i] && ci.is_constructor())) return;
+            s.seen[j] = i;
+            s.deps.push_back(j);
+        };
+        if (ci.is_quot()) {
+            if (owner[i] == i) use("Eq");
+            return;
+        }
+        if (ci.is_recursor()) return; // generated by the kernel
+        ptr_pair_set overflow;
+        s.walk(ci.get_type(), i, overflow, use);
+        if (ci.has_value(true)) s.walk(ci.get_value(true), i, overflow, use);
+    }
+
+public:
+    constants decls;
+    indices pending, generated, ready;
+    size_t nodes = 0;
+
+    void extract(object * tree, size_t threads) {
+        // This covers all reachable types and values. Forcing a shared thunk
+        // also marks its result before publishing it to other threads.
+        mark_mt(tree);
+        if (obj_tag(tree) == 0 || !is_scalar(cnstr_get(tree, 1))) {
+            collect_constants(tree, true, decls);
+        } else {
+            object * cs = cnstr_get(tree, 2);
+            if (obj_tag(tree) == 2) cs = lean_thunk_get(cs);
+            std::atomic<size_t> next{0};
+            std::vector<constants> parts(threads);
+            replay_workers(threads, [&](size_t t) {
+                for (;;) {
+                    size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= lean_array_size(cs)) break;
+                    collect_constants(lean_array_cptr(cs)[i], true, parts[t]);
+                }
+            });
+            size_t size = 0;
+            for (auto & part : parts) size += part.size();
+            decls.reserve(size);
+            for (auto & part : parts) std::move(part.begin(), part.end(), std::back_inserter(decls));
+        }
+        require_replay(decls.size() < absent && decls.size() <= std::numeric_limits<size_t>::max() / 4);
+        owner.reserve(decls.size());
+        size_t cap = 1;
+        while (cap < 2 * decls.size()) cap *= 2;
+        table.resize(cap);
+        for (index_t i = 0; i < decls.size(); ++i) {
+            auto const & n = decls[i].get_name();
+            auto & s = table[bucket(n)];
+            require_replay(!s.key);
+            s = {n.raw(), i};
+        }
+        for (index_t i = 0; i < decls.size(); ++i) {
+            owner.push_back(producer(i));
+            if (decls[i].is_constructor() || decls[i].is_recursor()) generated.push_back(i);
+        }
+    }
+
+    template<class F>
+    void successors(index_t i, F const & f) const {
+        for (size_t j = offsets[i]; j < offsets[i+1]; ++j)
+            f(children[j]);
+    }
+
+    void build(size_t threads) {
+        size_t n = decls.size();
+        struct edge { index_t from, to; };
+        std::vector<std::vector<edge>> parts(threads);
+        std::atomic<size_t> next{0};
+        replay_workers(threads, [&](size_t t) {
+            scanner s(n);
+            for (;;) {
+                size_t start = next.fetch_add(32, std::memory_order_relaxed);
+                if (start >= n) break;
+                for (size_t i = start; i < std::min(n, start + 32); ++i) {
+                    scan(i, s);
+                    for (auto j : s.deps) parts[t].push_back({j, owner[i]});
+                }
+            }
+        });
+        // Reverse the edges into compressed sparse rows for the ready queue.
+        pending.resize(n);
+        offsets.resize(n + 1);
+        for (auto & part : parts) {
+            for (auto e : part) {
+                ++offsets[e.from+1];
+                require_replay(++pending[e.to] != 0);
+            }
+        }
+        for (size_t i = 0; i < n; ++i) {
+            offsets[i+1] += offsets[i];
+            if (owner[i] == i) {
+                ++nodes;
+                if (!pending[i]) ready.push_back(i);
+            }
+        }
+        auto pos = offsets;
+        children.resize(offsets.back());
+        for (auto & part : parts)
+            for (auto e : part) children[pos[e.from]++] = e.to;
+
+        // Reject cycles before evaluating anything. During verification we
+        // release each successor as soon as its own last predecessor passes.
+        auto counts = pending;
+        auto order = ready;
+        for (size_t i = 0; i < order.size(); ++i)
+            successors(order[i], [&](index_t j) { if (!--counts[j]) order.push_back(j); });
+        require_replay(order.size() == nodes);
+    }
+
+    bool leaf(index_t i) const { return offsets[i] == offsets[i+1]; }
+
+    declaration block(index_t i) const {
+        auto const & ci = decls[i];
+        if (ci.is_quot()) return declaration(box(static_cast<unsigned>(declaration_kind::Quot)));
+        auto const & v = ci.to_inductive_val();
+        auto const & params = static_cast<nat const &>(cnstr_get_ref(v, 1));
+        require_replay(params.is_small());
+        buffer<inductive_type> types;
+        for (auto const & n : v.get_all()) {
+            auto const & type = decls[inductive(n)];
+            auto const & ind = type.to_inductive_val();
+            require_replay(ind.get_all() == v.get_all() && type.get_lparams() == ci.get_lparams() &&
+                           static_cast<nat const &>(cnstr_get_ref(ind, 1)) == params);
+            buffer<constructor> ctors;
+            for (auto const & c : ind.get_cnstrs()) {
+                auto j = lookup(c);
+                require_replay(j != absent && decls[j].is_constructor() &&
+                               decls[j].to_constructor_val().get_induct() == n);
+                ctors.push_back(constructor(c, decls[j].get_type()));
+            }
+            types.push_back(inductive_type(n, type.get_type(), constructors(ctors)));
+        }
+        return mk_inductive_decl(ci.get_lparams(), params, inductive_types(types), false);
+    }
+
+    void check_generated(environment const & env, object * same, size_t threads) const {
+        std::atomic<size_t> next{0};
+        replay_workers(threads, [&](size_t) {
+            for (;;) {
+                size_t p = next.fetch_add(1, std::memory_order_relaxed);
+                if (p >= generated.size()) return;
+                auto const & expected = decls[generated[p]];
+                auto actual = env.get(expected.get_name());
+                inc(same);
+                require_replay(unbox(lean_apply_2(same, actual.to_obj_arg(), expected.to_obj_arg())));
+            }
+        });
+    }
+};
+
+// The theorem and definition cases use the same checker for the header and
+// body. Imported expressions are already shared by the olean compactor.
+static void verify_constant(environment const & env, constant_info const & ci) {
+    // declaration.h already asserts matching tags for definitions, theorems and axioms.
+    static_assert(static_cast<unsigned>(declaration_kind::Opaque) == static_cast<unsigned>(constant_info_kind::Opaque));
+    declaration d(ci.raw(), true);
+    type_checker checker(env);
+    if (ci.is_definition()) {
+        auto const & v = ci.to_definition_val();
+        check_constant_val(env, v.to_constant_val(), checker);
+        check_body(env, d, v.to_constant_val(), v.get_value(), v.get_type(), checker);
+    } else if (ci.is_theorem()) {
+        auto const & v = ci.to_theorem_val();
+        check_theorem_header(env, v, v.get_type(), checker);
+        check_body(env, d, v.to_constant_val(), v.get_value(), v.get_type(), checker);
+    } else if (ci.is_opaque()) {
+        auto const & v = ci.to_opaque_val();
+        check_constant_val(env, v.to_constant_val(), checker);
+        check_body(env, d, v.to_constant_val(), v.get_value(), v.get_type(), checker);
+    } else {
+        require_replay(ci.is_axiom());
+        check_constant_val(env, ci.to_axiom_val().to_constant_val(), checker);
+    }
+}
+
+// One publisher owns all environment updates. Each worker checks a complete
+// declaration against the immutable prefix it took from the queue. In particular
+// neither a definition nor a reducible proof can be read before its body passes.
+class replay_scheduler {
+    replay_graph & graph;
+    std::mutex lock;
+    std::condition_variable work, result;
+    bool stopped = false;
+    indices completed, structural;
+    std::deque<index_t> queue;
+    environment published;
+
+    void enqueue(index_t i) {
+        auto const & ci = graph.decls[i];
+        if (ci.is_inductive() || ci.is_quot()) structural.push_back(i);
+        else if (graph.leaf(i)) queue.push_back(i);
+        else queue.push_front(i);
+    }
+
+    void stop() {
+        std::lock_guard<std::mutex> guard(lock);
+        stopped = true;
+        work.notify_all();
+        result.notify_one();
+    }
+
+    void worker() {
+        replay_lookups lookups;
+        flet<replay_lookups *> scope(g_replay_lookups, &lookups);
+        std::unique_lock<std::mutex> guard(lock);
+        for (;;) {
+            work.wait(guard, [&] { return stopped || !queue.empty(); });
+            if (stopped) return;
+            index_t i = queue.front();
+            queue.pop_front();
+            environment pre = published;
+            guard.unlock();
+            lookups.snapshot = pre.raw();
+            verify_constant(pre, graph.decls[i]);
+            guard.lock();
+            completed.push_back(i);
+            result.notify_one();
+        }
+    }
+
+    void publish() {
+        size_t remaining = graph.nodes;
+        indices batch;
+        while (remaining) {
+            {
+                std::unique_lock<std::mutex> guard(lock);
+                result.wait(guard, [&] { return stopped || !completed.empty() || !structural.empty(); });
+                require_replay(!stopped);
+                batch.clear();
+                batch.swap(completed);
+            }
+            environment env = published;
+            for (auto i : batch) {
+                auto const & ci = graph.decls[i];
+                // A block may have introduced a generated name since dispatch.
+                check_name(env, ci.get_name());
+                env = environment(lean_environment_add(env.steal(), ci.to_obj_arg()));
+            }
+            if (!structural.empty()) {
+                auto i = structural.back();
+                structural.pop_back();
+                env = env.add(graph.block(i));
+                batch.push_back(i);
+            }
+            mark_mt(env.raw());
+            std::lock_guard<std::mutex> guard(lock);
+            published = std::move(env);
+            remaining -= batch.size();
+            for (auto i : batch)
+                graph.successors(i, [&](index_t j) { if (!--graph.pending[j]) enqueue(j); });
+            if (!queue.empty()) work.notify_all();
+        }
+    }
+
+public:
+    replay_scheduler(replay_graph & g, environment const & env) : graph(g), published(env) {
+        mark_mt(published.raw());
+        for (auto i : graph.ready) enqueue(i);
+    }
+
+    environment check(size_t threads) {
+        replay_workers(threads + 1, [&](size_t t) {
+            try {
+                if (t) worker();
+                else { publish(); stop(); }
+            } catch (...) {
+                stop();
+                throw;
+            }
+        });
+        return published;
+    }
+};
+}
+#endif
+
+extern "C" LEAN_EXPORT uint8 lean_replay_constants_parallel(b_obj_arg env, b_obj_arg tree,
+                                                           b_obj_arg same, size_t threads) {
+#ifdef LEAN_MULTI_THREAD
+    try {
+        require_replay(threads > 1 && threads <= 64);
+        mark_mt(same);
+        replay_graph g;
+        auto stamp = std::chrono::steady_clock::now();
+        auto trace = [&](char const * stage) {
+            auto now = std::chrono::steady_clock::now();
+            if (std::getenv("LEAN_REPLAY_TRACE"))
+                std::fprintf(stderr, "replay %s n=%zu %.3fs\n", stage, g.decls.size(),
+                    std::chrono::duration<double>(now-stamp).count());
+            stamp = now;
+        };
+        g.extract(tree, threads);
+        trace("extract");
+        g.build(threads);
+        trace("graph");
+        auto checked = replay_scheduler(g, environment(env, true)).check(threads);
+        trace("check");
+        g.check_generated(checked, same, threads);
+        trace("generated");
+        return 1;
+    } catch (...) {
+        if (std::getenv("LEAN_REPLAY_TRACE")) std::fprintf(stderr, "replay retry\n");
+    }
+#endif
+    return 0;
 }
 
 void initialize_environment() {

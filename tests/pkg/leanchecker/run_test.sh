@@ -48,12 +48,18 @@ run lean --run ForgeReplay.lean "$TMP_DIR"
     for threads in 1 8; do
         export LEAN_NUM_THREADS=$threads
         leanchecker --fresh GoodBodies || exit 1
-        for mod in SelfProof ProofCycle UnfoldCycle NonProp WrongProof BadLevel BadOpaque SelfOpaque TwoErrors; do
+        leanchecker --fresh GoodInduct || exit 1
+        for mod in BadDef DefCycle BadHeader DuplicateLevel BadCtor BadRec \
+            SelfProof ProofCycle UnfoldCycle NonProp WrongProof BadLevel BadOpaque SelfOpaque TwoErrors; do
             log="$TMP_DIR/$mod.$threads"
             status=0
             leanchecker --fresh "$mod" > "$log" 2>&1 || status=$?
             test "$status" = 1 || exit 1
-            grep -q "while replaying declaration '" "$log" || exit 1
+            case "$mod" in
+                BadCtor) grep -q 'Invalid constructor ReplayUnit.mk' "$log" || exit 1 ;;
+                BadRec)  grep -q 'Invalid recursor ReplayUnit.rec' "$log" || exit 1 ;;
+                *) grep -q "while replaying declaration '" "$log" || exit 1 ;;
+            esac
             if [[ $threads != 1 ]]; then
                 diff -u "$TMP_DIR/$mod.1" "$log" || exit 1
             fi

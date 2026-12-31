@@ -244,18 +244,8 @@ end Replay
 
 open Replay
 
-/--
-"Replay" some constants into a `Kernel.Environment`, sending them to the kernel for checking.
-
-Throws a `IO.userError` if the kernel rejects a constant,
-or if there are malformed recursors or constructors for inductive types.
--/
-public def replay (newConstants : @& Std.HashMap Name ConstantInfo) (env : Kernel.Environment) :
-    IO Kernel.Environment := do
-  let threads := ((← IO.getEnv "LEAN_NUM_THREADS").bind String.toNat?).getD
-    (System.Platform.Internal.getHardwareConcurrency ()).toNat
-  -- Diagnostics count unfolds in a shared checker across header and body.
-  let maxJobs := if threads ≤ 1 || env.isDiagnosticsEnabled then 0 else max 256 (16 * threads)
+private def replayWithJobs (newConstants : @& Std.HashMap Name ConstantInfo)
+    (env : Kernel.Environment) (maxJobs : Nat) : IO Kernel.Environment := do
   let mut remaining := Std.HashSet.emptyWithCapacity newConstants.size
   for (n, ci) in newConstants do
     -- We skip unsafe constants, and also partial constants.
@@ -280,6 +270,37 @@ public def replay (newConstants : @& Std.HashMap Name ConstantInfo) (env : Kerne
       checkPostponedConstructors
       checkPostponedRecursors
   return s.env
+
+private def replayThreads : IO Nat := do
+  return ((← IO.getEnv "LEAN_NUM_THREADS").bind String.toNat?).getD
+    (System.Platform.Internal.getHardwareConcurrency ()).toNat
+
+/--
+"Replay" some constants into a `Kernel.Environment`, sending them to the kernel for checking.
+
+Throws a `IO.userError` if the kernel rejects a constant,
+or if there are malformed recursors or constructors for inductive types.
+-/
+public def replay (newConstants : @& Std.HashMap Name ConstantInfo) (env : Kernel.Environment) :
+    IO Kernel.Environment := do
+  let threads ← replayThreads
+  let maxJobs := if threads ≤ 1 || env.isDiagnosticsEnabled then 0 else max 256 (16 * threads)
+  replayWithJobs newConstants env maxJobs
+
+@[extern "lean_replay_constants_parallel"]
+private opaque replayParallel (env : @& Kernel.Environment) (tree : @& ImportedTree ConstantInfo)
+    (same : @& (ConstantInfo → ConstantInfo → Bool)) (threads : USize) : BaseIO Bool
+
+/-- Verify the resolved import closure in an empty environment. No environment or
+worker may outlive the caller's compacted regions. On any failure, replay in
+the original order to recover the precise kernel error and enclosing names. -/
+public def replayFresh (imported : ImportedConsts ConstantInfo) : IO Unit := do
+  let env := (← mkEmptyEnvironment).toKernelEnv
+  let threads ← replayThreads
+  if threads > 1 then
+    if ← replayParallel env imported.tree (· == ·) (min threads 64).toUSize then return
+  let m := imported.foldl (fun m n c => m.insert n c) ({} : Std.HashMap Name ConstantInfo)
+  discard <| replayWithJobs m env 0
 
 end Kernel.Environment
 

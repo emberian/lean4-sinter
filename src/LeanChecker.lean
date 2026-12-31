@@ -42,9 +42,8 @@ unsafe def replayFromImports (module : Name) : IO Unit := do
     env.freeRegions
 
 unsafe def replayFromFresh (module : Name) : IO Unit := do
-  Lean.withImportModules #[{module}] {} fun env => do
-    let imported := env.constants.map₁.foldl (fun m n c => m.insert n c) ({} : Std.HashMap Name ConstantInfo)
-    discard <| (← mkEmptyEnvironment).toKernelEnv.replay imported
+  Lean.withImportModules #[{module}] {} fun env =>
+    Kernel.Environment.replayFresh env.constants.map₁
 
 /-- Read the name of the main module from the `lake-manifest`. -/
 -- This has been copied from `ImportGraph.getCurrentModule` in the
@@ -107,6 +106,13 @@ unsafe def checkOlean (args : List String) (fresh verbose silent : Bool) : IO UI
   let mut targetModules := []
   let sp ← searchPathRef.get
   for target in targets do
+    -- A fresh replay needs just the named file. Keep the full search for
+    -- prefix requests and unusual search paths with a shadowed package.
+    if fresh then
+      if let some file ← sp.findModuleWithExt "olean" target then
+        if (← searchModuleNameOfFileName file sp) == some target then
+          targetModules := targetModules.insert target
+          continue
     let mut found := false
     for path in (← SearchPath.findAllWithExt sp "olean") do
       if let some m := (← searchModuleNameOfFileName path sp) then
@@ -116,8 +122,6 @@ unsafe def checkOlean (args : List String) (fresh verbose silent : Bool) : IO UI
     if not found then
       throw <| IO.userError s!"Could not find any oleans for: {target}"
   if fresh then
-    -- Dependency traversal stays on this thread. Replay uses the runtime pool
-    -- (LEAN_NUM_THREADS, defaulting to hardware concurrency) for bodies.
     if targetModules.length != 1 then
       throw <| IO.userError s!"--fresh flag is only valid when specifying a single module:\n\
         {targetModules}"
