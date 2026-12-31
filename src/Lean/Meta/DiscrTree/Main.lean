@@ -347,14 +347,15 @@ def insertIfSpecific [BEq α] (d : DiscrTree α) (e : Expr) (v : α) (noIndexAtA
   else
     return d.insertKeyValue keys v
 
-private def getKeyArgs (e : Expr) (isMatch root : Bool) : MetaM (Key × Array Expr) := do
+-- Retain the reduced expression (the domain for arrows) until a transition matches.
+private def getKeyArgs (e : Expr) (isMatch root : Bool) : MetaM (Key × Expr) := do
   let e ← reduceDT e root
   unless root do
     -- See pushArgs
     if let some v := toNatLit? e then
-      return (.lit v, #[])
+      return (.lit v, e)
   match e.getAppFn with
-  | .lit v         => return (.lit v, #[])
+  | .lit v         => return (.lit v, e)
   | .const c _     =>
     if (← getConfig).isDefEqStuckEx && e.hasExprMVar then
       if (← isReducible c) then
@@ -385,13 +386,13 @@ private def getKeyArgs (e : Expr) (isMatch root : Bool) : MetaM (Key × Array Ex
            because of metavariables. -/
         Meta.throwIsDefEqStuck
     let nargs := e.getAppNumArgs
-    return (.const c nargs, e.getAppRevArgs)
+    return (.const c nargs, e)
   | .fvar fvarId   =>
     let nargs := e.getAppNumArgs
-    return (.fvar fvarId nargs, e.getAppRevArgs)
+    return (.fvar fvarId nargs, e)
   | .mvar mvarId   =>
     if isMatch then
-      return (.other, #[])
+      return (.other, e)
     else do
       let cfg ← getConfig
       if cfg.isDefEqStuckEx then
@@ -409,44 +410,128 @@ private def getKeyArgs (e : Expr) (isMatch root : Bool) : MetaM (Key × Array Ex
           a regular metavariable here, otherwise we return the empty set of candidates.
           This is incorrect because it is equivalent to saying that there is no solution even if
           the caller assigns `?m` and try again. -/
-        return (.star, #[])
+        return (.star, e)
       else if (← mvarId.isReadOnlyOrSyntheticOpaque) then
-        return (.other, #[])
+        return (.other, e)
       else
-        return (.star, #[])
-  | .proj s i a .. =>
+        return (.star, e)
+  | .proj s i _ .. =>
     let nargs := e.getAppNumArgs
-    return (.proj s i nargs, #[a] ++ e.getAppRevArgs)
-  | .forallE _ d _ _ => return (.arrow, #[d])
-  | _ => return (.other, #[])
+    return (.proj s i nargs, e)
+  | .forallE _ d _ _ => return (.arrow, d)
+  | _ => return (.other, e)
 
-private abbrev getMatchKeyArgs (e : Expr) (root : Bool) : MetaM (Key × Array Expr) :=
+private abbrev getMatchKeyArgs (e : Expr) (root : Bool) : MetaM (Key × Expr) :=
   getKeyArgs e (isMatch := true) (root := root)
 
-private abbrev getUnifyKeyArgs (e : Expr) (root : Bool) : MetaM (Key × Array Expr) :=
+private abbrev getUnifyKeyArgs (e : Expr) (root : Bool) : MetaM (Key × Expr) :=
   getKeyArgs e (isMatch := false) (root := root)
 
+/-- Push only after finding the edge. Applications are consumed in reverse argument order,
+with the structure under a projection visited last. -/
+private def pushKeyArgs (todo : Array Expr) (k : Key) (e : Expr) : Array Expr :=
+  match k with
+  | .const .. | .fvar .. => pushRev todo e
+  | .proj .. => pushRev (todo.push e.getAppFn.projExpr!) e
+  | .arrow => todo.push e
+  | _ => todo
+where
+  pushRev (todo : Array Expr) : Expr → Array Expr
+    | .app f a => pushRev (todo.push a) f
+    | _ => todo
+
+/-- The low three bits distinguish constructors. A word is only a filter, never evidence of
+equality. Keep the hash used by the serialized root map independent of this encoding. -/
+@[inline] private def keyWord : Key → UInt64
+  | .star => 0
+  | .other => 1
+  | .lit v => (hash v <<< 3) ||| 2
+  | .fvar f n => (mixHash f.name.hash n.toUInt64 <<< 3) ||| 3
+  | .const c n => (mixHash c.hash n.toUInt64 <<< 3) ||| 4
+  | .arrow => 5
+  | .proj s i n => (mixHash (mixHash s.hash i.toUInt64) n.toUInt64 <<< 3) ||| 6
+
+private structure Transition where
+  word : UInt64
+  index : Nat
+  deriving Inhabited
+
+-- Memoize successful transitions at wide nodes, including forced module merges. Only numeric
+-- hints survive a query. Address reuse, concurrent replacement and hash collisions all fall
+-- back to the sorted children after checking the index and the actual key.
+private builtin_initialize transitions : Array (IO.Ref Transition) ←
+  (Array.range 256).mapM fun _ => IO.mkRef default
+
+private def findEdge? (cs : Array (Key × Trie α)) (k : Key) : MetaM (Option (Trie α)) := do
+  let word := keyWord k
+  if cs.size < 8 then
+    for (key, child) in cs do
+      if keyWord key == word && key == k then return some child
+    return none
+  let addr := unsafe (ptrAddrUnsafe cs).toUInt64
+  let some slot := transitions[(mixHash addr word &&& 255).toNat]? | unreachable!
+  let hint ← slot.get
+  if hint.word == word then
+    if h : hint.index < cs.size then
+      let (key, child) := cs[hint.index]
+      if key == k then return some child
+  let mut lo := 0
+  let mut hi := cs.size
+  while lo < hi do
+    let mid := (lo + hi) / 2
+    let (key, child) := cs[mid]!
+    if keyWord key == word && key == k then
+      slot.set { word, index := mid }
+      return some child
+    if key < k then lo := mid + 1 else hi := mid
+  return none
+
 private def getStarResult (d : DiscrTree α) : Array α :=
-  let result : Array α := .mkEmpty initCapacity
   match d.root.find? .star with
-  | none => result
-  | some c => result ++ c.nodeValues
+  | none => #[]
+  | some c => c.nodeValues
 
-private def getMatchLoop (todo : Array Expr) (c : Trie α) (result : Array α) : MetaM (Array α) :=
-  c.getMatchLoop (getMatchKeyArgs (root := false)) (· ++ ·) todo result
-
-private def getMatchRoot (d : DiscrTree α) (k : Key) (args : Array Expr) (result : Array α) : MetaM (Array α) :=
-  match d.root.find? k with
-  | none   => return result
-  | some c => getMatchLoop args c result
+private partial def getMatchLoop (todo : Array Expr) (c : Trie α) (result : Array α) : MetaM (Array α) := do
+  if let .suffix ks i v := c then
+    return (← suffix todo ks i v result)
+  if todo.isEmpty then
+    return result ++ c.nodeValues
+  let e := todo.back!
+  let todo := todo.pop
+  match c.force with
+  | ⟨.chain key child, _⟩ =>
+    if key == .star && !(← getConfig).isDefEqStuckEx then
+      return (← getMatchLoop todo child result)
+    let (k, args) ← getMatchKeyArgs e false
+    if key == .star then return (← getMatchLoop todo child result)
+    if key == k then getMatchLoop (pushKeyArgs todo k args) child result else return result
+  | ⟨.node _ cs, _⟩ =>
+    if h : 0 < cs.size then
+      let (k, args) ← getMatchKeyArgs e false
+      let result ← if cs[0].1 == .star then getMatchLoop todo cs[0].2 result else pure result
+      let some child ← findEdge? cs k | return result
+      getMatchLoop (pushKeyArgs todo k args) child result
+    else
+      return result
+where
+  suffix (todo : Array Expr) (ks : Array Key) (i : Nat) (v : α) (result : Array α) : MetaM (Array α) := do
+    if h : i < ks.size then
+      if todo.isEmpty then return result
+      let e := todo.back!
+      let todo := todo.pop
+      if ks[i] == .star then return (← suffix todo ks (i+1) v result)
+      let (k, args) ← getMatchKeyArgs e false
+      if ks[i] != k then return result
+      suffix (pushKeyArgs todo k args) ks (i+1) v result
+    else
+      return if todo.isEmpty then result.push v else result
 
 private def getMatchCore (d : DiscrTree α) (e : Expr) : MetaM (Key × Array α) :=
   withReducible do
     let result := getStarResult d
-    let (k, args) ← getMatchKeyArgs e (root := true)
-    match k with
-    | .star  => return (k, result)
-    | _      => return (k, (← getMatchRoot d k args result))
+    let (k, args) ← getMatchKeyArgs e true
+    let some c := d.root.find? k | return (k, result)
+    return (k, ← getMatchLoop (pushKeyArgs #[] k args) c result)
 
 /--
   Find values that match `e` in `d`.
@@ -469,7 +554,7 @@ partial def getMatchWithExtra (d : DiscrTree α) (e : Expr) : MetaM (Array (α �
 where
   mayMatchPrefix (k : Key) : MetaM Bool :=
     let cont (k : Key) : MetaM Bool :=
-      if d.root.find? k |>.isSome then
+      if d.root.contains k then
         return true
       else
         mayMatchPrefix k
@@ -480,7 +565,7 @@ where
     | _               => return false
 
   go (e : Expr) (numExtra : Nat) (result : Array (α × Nat)) : MetaM (Array (α × Nat)) := do
-    let result := result ++ (← getMatchCore d e).2.map (., numExtra)
+    let result := (← getMatchCore d e).2.foldl (fun r v => r.push (v, numExtra)) result
     if e.isApp then
       go e.appFn! (numExtra + 1) result
     else
@@ -542,7 +627,7 @@ partial def getUnify (d : DiscrTree α) (e : Expr) : MetaM (Array α) :=
       let result := getStarResult d
       match d.root.find? k with
       | none   => return result
-      | some c => process 0 args c result
+      | some c => process 0 (pushKeyArgs #[] k args) c result
 where
   process (skip : Nat) (todo : Array Expr) (c : Trie α) (result : Array α) : MetaM (Array α) := do
     if let .suffix ks i v := c then
@@ -553,6 +638,7 @@ where
     | 0 =>
       if todo.isEmpty then
         return result ++ c.nodeValues
+      let c := c.force.val
       if !c.hasChildren then
         return result
       let e     := todo.back!
@@ -564,9 +650,12 @@ where
         let result ← match c.starChild? with
           | some c => process 0 todo c result
           | none   => pure result
-        match c.findChild? k with
-        | some c => process 0 (todo ++ args) c result
-        | none   => return result
+        let child? ← match c with
+          | .chain key child => pure (if key == k then some child else none)
+          | .node _ cs => findEdge? cs k
+          | _ => unreachable!
+        let some child := child? | return result
+        process 0 (pushKeyArgs todo k args) child result
   /-- `process` on `.suffix ks i v`, without allocating its unfolding. -/
   processSuffix (skip : Nat) (todo : Array Expr) (ks : Array Key) (i : Nat) (v : α)
       (result : Array α) : MetaM (Array α) := do
@@ -584,7 +673,7 @@ where
         | .star  => processSuffix key.arity todo ks (i + 1) v result
         | _      =>
           let result ← if key == .star then processSuffix 0 todo ks (i + 1) v result else pure result
-          if key == k then processSuffix 0 (todo ++ args) ks (i + 1) v result else return result
+          if key == k then processSuffix 0 (pushKeyArgs todo k args) ks (i + 1) v result else return result
     else
       return if skip == 0 && todo.isEmpty then result.push v else result
 

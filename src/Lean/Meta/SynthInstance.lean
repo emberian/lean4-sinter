@@ -176,6 +176,7 @@ end MkTableKey
 
 /-- Remark: `mkTableKey` assumes `e` does not contain assigned metavariables. -/
 def mkTableKey [Monad m] [MonadMCtx m] (e : Expr) : m Expr := do
+  if !e.hasMVar then return e
   let (r, s) := MkTableKey.normExpr e |>.run { mctx := (← getMCtx) }
   setMCtx s.mctx
   return r
@@ -584,7 +585,9 @@ def consume (cNode : ConsumerNode) : SynthM Unit := do
      match entry? with
      | none       =>
        -- Remove unused arguments and try again, see comment at `removeUnusedArguments?`
-       match (← removeUnusedArguments? cNode.mctx mvar) with
+       -- Table-key normalization preserves binders. Only a telescope can lose arguments.
+       let reduced? ← if key.isForall then removeUnusedArguments? cNode.mctx mvar else pure none
+       match reduced? with
        | none => newSubgoal cNode.mctx key mvar waiter
        | some (mvarType', transformer) =>
          let key' ← withMCtx cNode.mctx <| mkTableKey mvarType'
@@ -1262,6 +1265,11 @@ private def synthInstanceConfig : Config :=
   { isDefEqStuckEx := true, transparency := .instances,
     foApprox := true, ctxApprox := true, constApprox := false, univApprox := false }
 
+private def mkRawKey (type : Expr) (maxResultSize : Nat) : MetaM SynthInstanceCacheKey := do
+  return { localInsts := ← getLocalInstances, type, synthPendingDepth := (← read).synthPendingDepth,
+           maxResultSize, optionFlags := ← getOptionFlags,
+           tracing := ← isTracingEnabledFor `Meta.synthInstance, isExporting := (← getEnv).isExporting }
+
 def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do
   -- Inside an enclosing query, this lookup is recorded as its dependency.
   let maxResultSize ← match maxResultSize? with
@@ -1275,6 +1283,21 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
   -- recorded with the answer that validation later compares.
   let base ← getOptionsUnrestricted
   let env ← getEnv
+  -- A ground inductive application is already in the form produced by preprocess. Neither
+  -- output wildcard (free variable or universe parameter) can occur in its raw key. Reuse
+  -- the validated answer, including a failed out-parameter check, before opening a new log.
+  -- Nested queries still need to merge dependencies into their parent.
+  if !parentRecording && !type.hasMVar && !type.hasFVar && !type.hasLevelParam &&
+      !type.hasLooseBVars && !base.hasTrace && (← read).customCanUnfoldPredicate?.isNone &&
+      !debug.synthInstance.checkCacheHits.get base then
+    if let .const name _ := type.getAppFn then
+      if let some entry ← findCachedResult? (← mkRawKey type maxResultSize) then
+        if let some (.inductInfo _) := env.find? name then
+          match entry.result? with
+          | none => return none
+          | some r =>
+            if r.numMVars == 0 && r.paramNames.isEmpty && !r.expr.hasFVar && !r.expr.hasMVar then
+              return some r.expr
   let parentDeps ← modifyGetThe Core.State fun s => (s.recordedDeps, { s with
     recordedDeps := { base, baseTrackedGen := env.trackedGen,
                       baseChangeLogPos := env.declChangeLog.size, baseConstGen := env.constGen }
@@ -1285,14 +1308,10 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
     (fun _ => return m!"{← instantiateMVars type}") do
   withConfig (fun _ => synthInstanceConfig) do
   withInTypeClassResolution do
-    let localInsts ← getLocalInstances
     let type ← instantiateMVars type
     let { type, cacheKeyType, kind } ← preprocess type
-    let rawKey : SynthInstanceCacheKey :=
-      { localInsts, type := cacheKeyType, synthPendingDepth := (← read).synthPendingDepth,
-        maxResultSize, optionFlags := (← getOptionFlags),
-        tracing := (← isTracingEnabledFor `Meta.synthInstance),
-        isExporting := (← getEnv).isExporting }
+    let rawKey ← mkRawKey cacheKeyType maxResultSize
+    let localInsts := rawKey.localInsts
     let runSearch : MetaM (Option AbstractMVarsResult) :=
       withNewMCtxDepth (allowLevelAssignments := true) do
         match kind with
