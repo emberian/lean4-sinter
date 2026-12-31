@@ -42,19 +42,19 @@ The IR interpreter counts calls to functions with 1–16 arguments. A hot functi
 
 ## Measured builds on Linux x86-64
 
-The following measurements used unmodified packages, stock v4.37.1 and the `sinter` alias with [Sinter 30b3346](https://github.com/emberian/sinter/commit/30b334619d1d25dcf1c4af0343982299075b9727). Times are elapsed seconds on a shared machine. Each row uses the median of three fresh runs except the two `FixedPrefix` comparisons, each measured once per toolchain.
+The following measurements used unmodified packages, stock v4.37.1 and the `sinter` alias with a Linux `sinterc` build whose SHA-256 starts with `b7c4383392734878`. Times are elapsed seconds on a shared machine. Each row uses the median of three fresh runs except the two `FixedPrefix` comparisons, each measured once per toolchain.
 
 | Workload | Stock | Sinter |
 |---|---:|---:|
-| Lake `examples/deps/bar`, clean build of eight modules | 2.18 s | 2.11 s |
-| `tests/meta_jit`, clean default build | 2.77 s | 3.00 s |
-| `tests/meta_jit/Module.lean` with imports built | 3.25 s | 0.57 s |
-| `tests/meta_jit/Rewrite.lean` with imports built | 3.07 s | 0.86 s |
-| `tests/meta_jit/Subset.lean` with imports built | 1.37 s | 0.67 s |
-| [Original 97-check FixedPrefix.lean](https://github.com/emberian/sinter/blob/68137031681278cabb2db3410957f54d79a5f259/Sinter/Runtime/FixedPrefix.lean) with imports built | 114.70 s | 32.86 s |
-| `+Sinter.Runtime.FixedPrefix`, clean build of 40 modules | 148.73 s | 253.24 s |
+| Lake `examples/deps/bar`, clean build of eight modules | 1.66 s | 1.45 s |
+| `tests/meta_jit`, clean default build | 1.94 s | 1.75 s |
+| `tests/meta_jit/Module.lean` with imports built | 2.23 s | 0.40 s |
+| `tests/meta_jit/Rewrite.lean` with imports built | 1.94 s | 0.57 s |
+| `tests/meta_jit/Subset.lean` with imports built | 0.91 s | 0.52 s |
+| [Original 97-check FixedPrefix.lean](https://github.com/emberian/sinter/blob/68137031681278cabb2db3410957f54d79a5f259/Sinter/Runtime/FixedPrefix.lean) with imports built | 92.77 s | 9.46 s |
+| `+Sinter.Runtime.FixedPrefix`, clean build of 40 modules | 131.65 s | 73.97 s |
 
-The `bar` executable shrank from 6,102,432 to 27,976 bytes. Its median peak runtime RSS fell from 8,792 to 2,060 KiB. A separate process trace showed one `sinterc` invocation and no C compiler or linker. The build outputs for the C FFI examples matched the stock binaries byte for byte. All compared Lean modules produced identical `.olean` files.
+The `bar` executable shrank from 6,102,432 to 26,736 bytes. Its median peak runtime RSS fell from 8,476 to 2,056 KiB. A separate process trace showed one `sinterc` invocation and no C compiler or linker. The build outputs for the C FFI examples matched the stock binaries byte for byte. All compared Lean modules produced identical `.olean` files.
 
 ## Earlier measurements on individual workloads
 
