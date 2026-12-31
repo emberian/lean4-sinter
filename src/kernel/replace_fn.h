@@ -6,6 +6,7 @@ Author: Leonardo de Moura
 */
 #pragma once
 #include <cstdlib>
+#include <cstring>
 #include <new>
 #include <tuple>
 #include "runtime/interrupt.h"
@@ -18,15 +19,16 @@ namespace lean {
    its result. Open addressing, as `std::unordered_map` allocates a node per entry. Keys are not
    reference counted: they are subterms of the traversed term. Inserting an existing key keeps the
    old value. */
-class replace_cache {
+template<bool OwnValues>
+class replace_cache_impl {
     struct slot {
         lean_object * m_key; // `nullptr` if empty
         unsigned      m_offset;
-        lean_object * m_val; // owned
+        lean_object * m_val;
     };
     static constexpr size_t initial_capacity = 16;
     // Most traversals cache only a few subterms, so the first slots need no allocation.
-    slot   m_initial[initial_capacity] = {};
+    slot   m_initial[initial_capacity];
     slot * m_slots = m_initial;
     size_t m_mask  = initial_capacity - 1;
     size_t m_size  = 0;
@@ -58,18 +60,21 @@ class replace_cache {
             std::free(old);
     }
 public:
-    replace_cache() {}
-    replace_cache(replace_cache const &) = delete;
-    ~replace_cache() {
-        if (!m_size) return;
-        for (size_t i = 0; i <= m_mask; i++)
-            if (m_slots[i].m_key)
-                lean_dec(m_slots[i].m_val);
+    replace_cache_impl() {}
+    replace_cache_impl(replace_cache_impl const &) = delete;
+    ~replace_cache_impl() {
+        if constexpr (OwnValues) {
+            if (!m_size) return;
+            for (size_t i = 0; i <= m_mask; i++)
+                if (m_slots[i].m_key)
+                    lean_dec(m_slots[i].m_val);
+        }
         if (m_slots != m_initial)
             std::free(m_slots);
     }
     /* The cached result for `k` at `offset`, or `nullptr`; borrowed. */
     lean_object * find(lean_object * k, unsigned offset = 0) const {
+        if (!m_size) return nullptr;
         size_t i = hash_of(k, offset) & m_mask;
         while (lean_object * key = m_slots[i].m_key) {
             if (key == k && m_slots[i].m_offset == offset)
@@ -79,6 +84,7 @@ public:
         return nullptr;
     }
     void insert(lean_object * k, unsigned offset, object_ref const & v) {
+        if (!m_size) std::memset(m_initial, 0, sizeof(m_initial));
         if (2 * (m_size + 1) > m_mask + 1)
             grow();
         size_t i = hash_of(k, offset) & m_mask;
@@ -87,11 +93,13 @@ public:
                 return;
             i = (i + 1) & m_mask;
         }
-        lean_inc(v.raw());
+        if constexpr (OwnValues) lean_inc(v.raw());
         m_slots[i] = slot{k, offset, v.raw()};
         m_size++;
     }
 };
+
+using replace_cache = replace_cache_impl<true>;
 
 /* The default `skip` of `replace_tpl`: no subterm is skipped. */
 struct replace_skip_none {
@@ -102,10 +110,16 @@ extern "C" object * lean_expr_mk_app(obj_arg f, obj_arg a);
 
 template<typename F, typename S>
 class replace_rec_fn {
-    replace_cache m_cache;
+    // Each returned child is kept alive by the caller until its parent
+    // contains that exact child. Unchanged parents retain their original
+    // children. Thus a single top-down replacement can borrow every result.
+    replace_cache_impl<false> m_cache;
     F const & m_f;
     S         m_skip;
     bool      m_use_cache;
+
+    static expr const * immediate(expr const & e, bool skip) { return skip ? &e : nullptr; }
+    static expr const * immediate(expr const &, expr const * r) { return r; }
 
     expr save_result(expr const & e, unsigned offset, expr r, bool shared) {
         if (shared)
@@ -114,8 +128,8 @@ class replace_rec_fn {
     }
 
     expr apply(expr const & e, unsigned offset, bool root = false) {
-        if (m_skip(e, offset))
-            return e;
+        if (auto r = immediate(e, m_skip(e, offset)))
+            return *r;
         bool shared = false;
         // No proper subterm of an expression DAG can be the root.
         if (!root && m_use_cache && !is_likely_unshared(e)) {
@@ -162,18 +176,21 @@ class replace_rec_fn {
             lean_unreachable();
         }
     }
-public:
     replace_rec_fn(F const & f, S const & skip, bool use_cache):m_f(f), m_skip(skip), m_use_cache(use_cache) {}
 
-    expr operator()(expr const & e) { return apply(e, 0, true); }
+public:
+    static expr run(expr const & e, F const & f, S const & skip, bool use_cache) {
+        return replace_rec_fn(f, skip, use_cache).apply(e, 0, true);
+    }
 };
 
 /** \brief `replace` for a statically known `f`, avoiding the `std::function` indirection at every visited node.
     `skip(m, offset)` may only hold if `f(m, offset)` is `m` itself; such subterms are returned without
-    consulting or filling the cache, which costs more than `f`'s own early exit. */
+    consulting or filling the cache, which costs more than `f`'s own early exit. Alternatively,
+    `skip` may return a borrowed result of `f` directly or nullptr to request normal traversal. */
 template<typename F, typename S = replace_skip_none>
 expr replace_tpl(expr const & e, F const & f, bool use_cache = true, S const & skip = S()) {
-    return replace_rec_fn<F, S>(f, skip, use_cache)(e);
+    return replace_rec_fn<F, S>::run(e, f, skip, use_cache);
 }
 
 /**

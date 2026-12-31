@@ -49,7 +49,8 @@ run lean --run ForgeReplay.lean "$TMP_DIR"
         export LEAN_NUM_THREADS=$threads
         leanchecker --fresh GoodBodies || exit 1
         leanchecker --fresh GoodInduct || exit 1
-        for mod in BadDef DefCycle BadHeader DuplicateLevel BadCtor BadRec \
+        leanchecker --fresh GoodWide || exit 1
+        for mod in BadOrder BadUnusedArg BadDef DefCycle BadHeader DuplicateLevel BadCtor BadRec \
             SelfProof ProofCycle UnfoldCycle NonProp WrongProof BadLevel BadOpaque SelfOpaque TwoErrors; do
             log="$TMP_DIR/$mod.$threads"
             status=0

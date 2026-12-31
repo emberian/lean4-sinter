@@ -29,8 +29,6 @@ static expr instantiate_core(expr const & a, size_t start, size_t n, T const * s
         if (i >= n)
             return mk_bvar(idx - n);
         expr const & v = subst_at(subst, Rev ? n - 1 - i : i);
-        if (!offset || !has_loose_bvars(v))
-            return v;
         return lift_loose_bvars(v, offset);
     };
     if (is_bvar(a))
@@ -39,8 +37,18 @@ static expr instantiate_core(expr const & a, size_t start, size_t n, T const * s
             if (is_bvar(m))
                 return some_expr(replace_var(m, offset));
             return none_expr();
-        }, true, [=](expr const & m, unsigned offset) {
-            return s + offset >= get_loose_bvar_range(m);
+        }, true, [=](expr const & m, unsigned offset) -> expr const * {
+            auto range = get_loose_bvar_range(m);
+            if (s + offset >= range) return &m;
+            // A substitution already in scope is its own memoized result.
+            if (is_bvar(m)) {
+                size_t i = range - 1 - s - offset;
+                if (i < n) {
+                    expr const & v = subst_at(subst, Rev ? n - 1 - i : i);
+                    if (!offset || !has_loose_bvars(v)) return &v;
+                }
+            }
+            return nullptr;
         });
 }
 
@@ -54,6 +62,10 @@ expr instantiate(expr const & e, expr const & s) { return instantiate(e, 0, s); 
 
 extern "C" LEAN_EXPORT object * lean_expr_instantiate1(object * a0, object * e0) {
     return instantiate_core<false>(TO_REF(expr, a0), 0, 1, &e0).steal();
+}
+
+expr instantiate_borrowed(expr const & e, size_t n, object * const * s) {
+    return instantiate_core<false>(e, 0, n, s);
 }
 
 static object * lean_expr_instantiate_core(b_obj_arg a0, size_t n, object ** subst) {

@@ -63,3 +63,17 @@ def main (args : List String) : IO Unit := do
   emit `GoodBodies <| many ++ [defNat `three (mkRawNatLit 3), defNat `aliasThree (mkConst `three),
     proof `baseProof (mkConst ``True.intro), proof `useProof (mkConst `baseProof),
     opaqueNat `baseNat (mkRawNatLit 3), opaqueNat `useNat (mkConst `baseNat)]
+  -- Exceed the inline argument buffer. The thirteenth de Bruijn index
+  -- selects 10, then the remaining argument applies to the partial sum.
+  let pick := (List.range 24).foldl
+    (fun f _ => mkLambda `x .default nat f) (mkApp (mkConst ``Nat.add) (mkBVar 13))
+  let args := (List.range 24).toArray.map mkRawNatLit
+  let partialSum := mkAppN pick args
+  let wide (expected : Nat) := Declaration.thmDecl {
+    name := `wide, levelParams := [],
+    type := mkApp3 (mkConst ``Eq [.one]) nat (mkApp partialSum (mkRawNatLit 7)) (mkRawNatLit expected)
+    value := mkApp2 (mkConst ``Eq.refl [.one]) nat (mkRawNatLit expected) }
+  emit `GoodWide [wide 17]
+  emit `BadOrder [wide 20]
+  emit `BadUnusedArg [defNat `unusedArg <| mkApp
+    (mkAppN pick (args.set! 18 (mkConst ``Bool.true))) (mkRawNatLit 7)]

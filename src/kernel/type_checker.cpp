@@ -259,46 +259,66 @@ static bool is_eager_reduce(expr const & e) {
     return is_app(e) && is_app(app_fn(e)) && is_const(app_fn(app_fn(e)), *g_eager_reduce);
 }
 
-expr type_checker::infer_app(expr const & e, bool infer_only) {
-    buffer<expr> args;
-    expr const & f = get_app_args(e, args);
-    size_t nargs = args.size();
-    size_t j = 0;
-    // A previously checked shared prefix can start the telescope. Looking
-    // it up must not transfer an unchecked inference into the checked cache.
-    auto initial_type = [&]() -> expr {
-        if (!infer_only) {
-            size_t suffix = 1;
-            for (auto p = &app_fn(e); is_app(*p); p = &app_fn(*p), ++suffix) {
-                if (!is_shared(*p)) continue;
-                if (auto hit = m_st->m_infer_type[false].find(*p)) {
-                    j = nargs - suffix;
-                    return *hit;
-                }
-            }
+// The caller owns the application throughout type checking. Collect its
+// arguments in de Bruijn order without retaining or reversing them.
+class app_spine {
+    buffer<object *> m_args;
+public:
+    size_t size() const { return m_args.size(); }
+    expr const & arg(size_t i) const { return TO_REF(expr, m_args[size() - i - 1]); }
+    void push(expr const & e) { m_args.push_back(e.raw()); }
+    expr const & collect(expr const & e) {
+        auto p = &e;
+        while (is_app(*p)) {
+            push(app_arg(*p));
+            p = &app_fn(*p);
         }
-        return infer_type_core(f, infer_only);
+        return *p;
+    }
+    expr subst(expr const & e, size_t start, size_t end) const {
+        lean_assert(start <= end && end <= size());
+        return instantiate_borrowed(e, end - start, m_args.data() + (size() - end));
+    }
+    expr apply(expr f, size_t start = 0) const {
+        for (size_t i = start; i < size(); ++i)
+            f = expr(lean_expr_mk_app(f.steal(), arg(i).to_obj_arg()));
+        return f;
+    }
+};
+
+expr type_checker::infer_app(expr const & e, bool infer_only) {
+    app_spine args;
+    auto initial_type = [&]() -> expr {
+        auto p = &e;
+        do {
+            args.push(app_arg(*p));
+            p = &app_fn(*p);
+            if (!is_app(*p)) return infer_type_core(*p, infer_only);
+            // Only a checked prefix can discharge the corresponding checks.
+            if (!infer_only && is_shared(*p))
+                if (auto hit = m_st->m_infer_type[false].find(*p)) return *hit;
+        } while (true);
     };
     expr f_type = initial_type();
-    for (size_t i = j; i < nargs; ++i) {
+    size_t j = 0;
+    for (size_t i = 0; i < args.size(); ++i) {
         if (!is_pi(f_type)) {
-            f_type = ensure_pi_core(instantiate_rev(f_type, i - j, args.data() + j),
-                                    e, infer_only ? 0 : nargs - 1 - i);
+            f_type = ensure_pi_core(args.subst(f_type, j, i), e, infer_only ? 0 : args.size() - 1 - i);
             j = i;
         }
         if (!infer_only) {
             auto const & domain = binding_domain(f_type);
-            expr d_type = has_loose_bvars(domain) ? instantiate_rev(domain, i - j, args.data() + j) : domain;
-            expr a_type = infer_type_core(args[i], false);
-            flet<bool> scope(m_eager_reduce, m_eager_reduce || is_eager_reduce(args[i]));
+            expr d_type = has_loose_bvars(domain) ? args.subst(domain, j, i) : domain;
+            expr a_type = infer_type_core(args.arg(i), false);
+            flet<bool> scope(m_eager_reduce, m_eager_reduce || is_eager_reduce(args.arg(i)));
             if (!is_def_eq(a_type, d_type)) {
-                expr pi = instantiate_rev(f_type, i - j, args.data() + j);
-                throw app_type_mismatch_exception(env(), m_lctx, app_prefix(e, nargs - 1 - i), pi, a_type);
+                expr pi = args.subst(f_type, j, i);
+                throw app_type_mismatch_exception(env(), m_lctx, app_prefix(e, args.size() - 1 - i), pi, a_type);
             }
         }
         f_type = binding_body(f_type);
     }
-    return has_loose_bvars(f_type) ? instantiate_rev(f_type, nargs - j, args.data() + j) : f_type;
+    return has_loose_bvars(f_type) ? args.subst(f_type, j, args.size()) : f_type;
 }
 
 expr type_checker::infer_let(expr const & _e, bool infer_only) {
@@ -338,8 +358,8 @@ expr type_checker::infer_proj(expr const & e, bool infer_only) {
     size_t idx;
     if (!to_proj_idx(proj_idx(e), idx))
         throw invalid_proj_exception(env(), m_lctx, e);
-    buffer<expr> args;
-    expr const & I = get_app_args(type, args);
+    app_spine args;
+    expr const & I = args.collect(type);
     if (!is_constant(I))
         throw invalid_proj_exception(env(), m_lctx, e);
     name const & I_name  = const_name(I);
@@ -358,7 +378,7 @@ expr type_checker::infer_proj(expr const & e, bool infer_only) {
         lean_assert(i < args.size());
         r = whnf(r);
         if (!is_pi(r)) throw invalid_proj_exception(env(), m_lctx, e);
-        r = instantiate(binding_body(r), args[i]);
+        r = instantiate(binding_body(r), args.arg(i));
     }
     bool is_prop_type = is_prop(type);
     for (size_t i = 0; i < idx; i++) {
@@ -506,8 +526,8 @@ expr type_checker::whnf_fvar(expr const & e, bool cheap_rec, bool cheap_proj) {
 optional<expr> type_checker::reduce_proj_core(expr c, name const & sname, size_t idx) {
     if (is_string_lit(c))
         c = whnf(string_lit_to_constructor(c));
-    buffer<expr> args;
-    expr const & mk = get_app_args(c, args);
+    app_spine args;
+    expr const & mk = args.collect(c);
     if (!is_constant(mk))
         return none_expr();
     constant_info mk_info = env().get(const_name(mk));
@@ -521,7 +541,7 @@ optional<expr> type_checker::reduce_proj_core(expr c, name const & sname, size_t
         return none_expr();
     size_t nparams = mk_val.get_nparams();
     if (nparams + idx < args.size())
-        return some_expr(args[nparams + idx]);
+        return some_expr(args.arg(nparams + idx));
     else
         return none_expr();
 }
@@ -611,20 +631,18 @@ expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
         }
         expr f = whnf_core(f0, cheap_rec, cheap_proj);
         if (is_eqp(f, f0) && !is_lambda(f)) return e;
-        buffer<expr> args;
-        get_app_rev_args(e, args);
+        app_spine args;
+        args.collect(e);
         if (is_lambda(f)) {
             size_t m = 1;
-            size_t num_args = args.size();
-            while (is_lambda(binding_body(f)) && m < num_args) {
-                f = binding_body(f);
-                m++;
+            auto body = &binding_body(f);
+            while (is_lambda(*body) && m < args.size()) {
+                body = &binding_body(*body);
+                ++m;
             }
-            lean_assert(m <= num_args);
-            r = whnf_core(mk_rev_app(instantiate(binding_body(f), m, args.data() + (num_args - m)), num_args - m, args.data()),
-                          cheap_rec, cheap_proj);
+            r = whnf_core(args.apply(args.subst(*body, 0, m), m), cheap_rec, cheap_proj);
         } else {
-            r = whnf_core(mk_rev_app(f, args.size(), args.data()), cheap_rec, cheap_proj);
+            r = whnf_core(args.apply(std::move(f)), cheap_rec, cheap_proj);
         }
         break;
     }
@@ -676,11 +694,11 @@ optional<expr> type_checker::unfold_definition_core(expr const & e) {
 /* Unfold head(e) if it is a constant */
 optional<expr> type_checker::unfold_definition(expr const & e) {
     if (is_app(e)) {
-        expr f0 = get_app_fn(e);
-        if (auto f  = unfold_definition_core(f0)) {
-            buffer<expr> args;
-            get_app_rev_args(e, args);
-            return some_expr(mk_rev_app(*f, args));
+        expr const & f0 = get_app_fn(e);
+        if (auto f = unfold_definition_core(f0)) {
+            app_spine args;
+            args.collect(e);
+            return some_expr(args.apply(std::move(*f)));
         } else {
             return none_expr();
         }
@@ -888,7 +906,7 @@ bool type_checker::is_def_eq(levels const & ls1, levels const & ls2) {
 /** \brief This is an auxiliary method for is_def_eq. It handles the "easy cases". */
 lbool type_checker::quick_is_def_eq(expr const & t, expr const & s) {
     /* Cheap structural check plus the positive `is_def_eq` cache. */
-    if (t == s || succeeded_before(t, s))
+    if (is_eqp(t, s) || (hash(t) == hash(s) && t == s) || succeeded_before(t, s))
         return l_true;
     if (t.kind() == s.kind()) {
         switch (t.kind()) {
@@ -915,13 +933,14 @@ lbool type_checker::quick_is_def_eq(expr const & t, expr const & s) {
 /** \brief Return true if arguments of \c t are definitionally equal to arguments of \c s.
     This method is used to implement an optimization in the method \c is_def_eq. */
 bool type_checker::is_def_eq_args(expr t, expr s) {
-    while (is_app(t) && is_app(s)) {
-        if (!is_def_eq(app_arg(t), app_arg(s)))
-            return false;
-        t = app_fn(t);
-        s = app_fn(s);
+    expr const * lhs = &t, * rhs = &s;
+    while (is_app(*lhs) && is_app(*rhs)) {
+        if (is_eqp(*lhs, *rhs)) return true;
+        if (!is_def_eq(app_arg(*lhs), app_arg(*rhs))) return false;
+        lhs = &app_fn(*lhs);
+        rhs = &app_fn(*rhs);
     }
-    return !is_app(t) && !is_app(s);
+    return !is_app(*lhs) && !is_app(*rhs);
 }
 
 /** \brief Try to solve (fun (x : A), B) =?= s by trying eta-expansion on s */
@@ -968,11 +987,11 @@ bool type_checker::try_eta_struct_core(expr const & t_, expr const & s_) {
         s = mk_app(s, fvars);
     };
     lean_assert(get_app_num_args(s) == num_ctor_args);
-    buffer<expr> s_args;
-    get_app_args(s, s_args);
+    app_spine s_args;
+    s_args.collect(s);
     for (size_t i = sf_val.get_nparams(); i < s_args.size(); i++) {
         expr proj = mk_proj(sf_val.get_induct(), i - sf_val.get_nparams(), t);
-        if (!is_def_eq(proj, s_args[i])) return false;
+        if (!is_def_eq(proj, s_args.arg(i))) return false;
     }
     return true;
 }
@@ -983,14 +1002,13 @@ bool type_checker::try_eta_struct_core(expr const & t_, expr const & s_) {
     Return false otherwise. */
 bool type_checker::is_def_eq_app(expr const & t, expr const & s) {
     if (is_app(t) && is_app(s)) {
-        buffer<expr> t_args;
-        buffer<expr> s_args;
-        expr t_fn = get_app_args(t, t_args);
-        expr s_fn = get_app_args(s, s_args);
+        app_spine t_args, s_args;
+        auto const & t_fn = t_args.collect(t);
+        auto const & s_fn = s_args.collect(s);
         if (is_def_eq(t_fn, s_fn) && t_args.size() == s_args.size()) {
             size_t i = 0;
             for (; i < t_args.size(); i++) {
-                if (!is_def_eq(t_args[i], s_args[i]))
+                if (!is_def_eq(t_args.arg(i), s_args.arg(i)))
                     break;
             }
             if (i == t_args.size())
