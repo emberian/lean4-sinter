@@ -11,6 +11,8 @@ import Lake.Config.Monad
 import Lake.Build.Job.Monad
 import Lake.Build.Index
 import Init.Omega
+import Init.Data.String.Search
+import Init.System.Platform
 
 /-! # Build Runner
 
@@ -452,8 +454,7 @@ public def Workspace.checkNoBuild
   let result ← monitorBuild mctx job
   return result.isOk -- `isOk` means no failures, and thus no `--no-build` failures
 
-/-- Run a build function in the Workspace's context and await the result. -/
-public def Workspace.runBuild
+private def Workspace.runBuildCore
   (ws : Workspace) (build : FetchM (Job α)) (cfg : BuildConfig := {})
 : IO α := do
   let jobs ← mkJobQueue
@@ -463,6 +464,43 @@ public def Workspace.runBuild
   let job ← startBuild bctx build
   let result ← monitorBuild mctx job
   finalizeBuild cfg bctx mctx result
+
+private def shellArg (path : FilePath) : String :=
+  "'" ++ path.toString.replace "'" "'\\''" ++ "'"
+
+/-- Run a build function in the Workspace's context and await the result. -/
+public def Workspace.runBuild
+  (ws : Workspace) (build : FetchM (Job α)) (cfg : BuildConfig := {})
+: IO α := do
+  let install := ws.lakeEnv.lean
+  let worker := install.sysroot / "providers" / "bin" / "sinterc"
+  if cfg.noBuild || !System.Platform.isLinux || !worker.isAbsolute ||
+      (← IO.getEnv "LEAN_SINTER_WORKER") == some "off" ||
+      (← IO.getEnv "LEAN_SINTER_SOCKET").isSome || !(← worker.pathExists) then
+    return ← ws.runBuildCore build cfg
+  IO.FS.withTempDir fun tmp => do
+    let dir ← IO.FS.realPath tmp
+    let socket := dir / "sinter.sock"
+    if socket.toString.utf8ByteSize >= 108 then return ← ws.runBuildCore build cfg
+    -- Scope the variable to this build's Lean jobs. Mutating the process
+    -- environment would race other workspaces running in the same Lake.
+    let launcher := dir / "lean"
+    IO.FS.writeFile launcher s!"#!/bin/sh\nexport LEAN_SINTER_SOCKET={shellArg socket}\nexec {shellArg install.lean} \"$@\"\n"
+    IO.setAccessRights launcher {user := {read := true, execution := true}}
+    let .ok child ← (IO.Process.spawn {
+      cmd := worker.toString, args := #["decide-daemon", "--socket", socket.toString]
+      stdin := .piped, stdout := .piped, env := #[("LEAN_SINTER_LAKE", "1")]
+    }).toBaseIO | return ← ws.runBuildCore build cfg
+    try
+      -- EOF on the control pipe also stops the daemon if Lake is interrupted.
+      unless (← child.stdout.getLine) == "READY\n" do
+        return ← ws.runBuildCore build cfg
+      let env := {ws.lakeEnv with lean := {install with lean := launcher}}
+      let localWs : Workspace := {ws with lakeEnv := env}
+      localWs.runBuildCore build cfg
+    finally
+      child.kill (force := false)
+      discard child.wait
 
 /-- Produce a build job in the Lake monad's workspace and await the result. -/
 @[inline] public def runBuild

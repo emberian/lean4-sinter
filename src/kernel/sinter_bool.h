@@ -9,6 +9,7 @@ Optional Linux resident reducer. This header is private to type_checker.cpp.
 #include <atomic>
 #include <cerrno>
 #include <climits>
+#include <cstring>
 #include <cstdlib>
 #include <csignal>
 #include <limits>
@@ -19,6 +20,8 @@ Optional Linux resident reducer. This header is private to type_checker.cpp.
 #include <poll.h>
 #include <spawn.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -50,7 +53,34 @@ static std::string bundled_worker(char const * requested) {
     path += "/../providers/bin/sinterc";
     if (!realpath(path.c_str(), provider) || !realpath(requested, actual) ||
         std::string(provider) != actual) return {};
-    return path;
+    return provider;
+}
+
+// Authenticate the connected endpoint before disclosing a quotation. The
+// procfs link names the actual executable, independently of argv and PATH.
+static int connect_worker(char const * socket_path, char const * provider) {
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (std::strlen(socket_path) >= sizeof addr.sun_path) return -1;
+    std::strcpy(addr.sun_path, socket_path);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -1;
+    ucred cred{};
+    socklen_t size = sizeof cred;
+    if (!connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr) &&
+        !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &size) &&
+        size == sizeof cred && cred.uid == geteuid() && cred.pid > 0) {
+        char proc[64], exe[PATH_MAX];
+        std::snprintf(proc, sizeof proc, "/proc/%d/exe", cred.pid);
+        auto n = readlink(proc, exe, sizeof exe);
+        struct stat peer{}, bundled{};
+        if (n > 0 && static_cast<size_t>(n) == std::strlen(provider) &&
+            !std::memcmp(exe, provider, n) && !stat(proc, &peer) && !stat(provider, &bundled) &&
+            peer.st_dev == bundled.st_dev && peer.st_ino == bundled.st_ino)
+            return fd;
+    }
+    close(fd);
+    return -1;
 }
 
 using word = uint32_t;
@@ -569,7 +599,19 @@ class worker {
         fd = -1;
         pid = -1;
     }
-    bool start(char const * path, bool pair) {
+    bool start(char const * path, bool pair, bool trace) {
+        if (auto sock = std::getenv("LEAN_SINTER_SOCKET"); sock && *sock) {
+            using namespace std::chrono;
+            auto start = steady_clock::now();
+            fd = connect_worker(sock, path);
+            if (fd >= 0) {
+                if (trace) std::fprintf(stderr, "sinter: daemon connect_us=%lld\n",
+                    (long long)duration_cast<microseconds>(steady_clock::now()-start).count());
+                // Only a private worker has a pid that stop() may reap.
+                return true;
+            }
+            if (trace) std::fprintf(stderr, "sinter: refusing decision socket, starting private worker\n");
+        }
         int ends[2];
         if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends)) return false;
         posix_spawn_file_actions_t act;
@@ -588,6 +630,7 @@ class worker {
         if (!ok) { close(ends[0]); return false; }
         fd = ends[0];
         pid = child;
+        if (trace) std::fprintf(stderr, "sinter: worker spawn pid=%d\n", pid);
         return true;
     }
     declarations sent, audited;
@@ -685,7 +728,7 @@ public:
         if (trace) std::fprintf(stderr,"sinter: %ssend decls=%zu nodes=%u bytes=%zu quote_us=%lld audited=%zu\n",
             rhs ? "open " : "",q.added.size(),q.exprs.count,rq.size(),
             (long long)duration_cast<microseconds>(encoded-startTime).count(),a.added.size());
-        if (fd < 0 && !start(path, rhs != nullptr)) return -1;
+        if (fd < 0 && !start(path, rhs != nullptr, trace)) return -1;
         char reply[5];
         if (!exchange(rq,reply) || reply[0] != 'R' || reply[1] != '2' || reply[3] != '\n' ||
             (reply[2] != '?' && (rhs ? (reply[2] != '=' && reply[2] != '!') : (reply[2] != '0' && reply[2] != '1')))) {
