@@ -556,15 +556,15 @@ struct sinter_meta_cache {
 
         bool pending() const { return m_calls < threshold || m_retry; }
     };
-    sinter_meta_api_v1 const * m_api;
-    sinter_meta_api_v2 const * m_v2;
-    void * m_context;
+    sinter_meta_api_v1 const * m_api = nullptr;
+    sinter_meta_api_v2 const * m_v2 = nullptr;
+    void * m_context = nullptr;
+    bool m_attempted = false;
     bool m_trace;
     bool m_trace_abi;
     std::unordered_map<object *, entry> m_entries;
 
-    sinter_meta_cache(sinter_meta_api_v1 const * api, sinter_meta_api_v2 const * v2):
-        m_api(api), m_v2(v2), m_context(api->create()) {
+    sinter_meta_cache() {
         auto trace = std::getenv("SINTER_META_TRACE");
         m_trace = trace != nullptr;
         m_trace_abi = trace && std::strcmp(trace, "abi") == 0;
@@ -587,7 +587,8 @@ struct sinter_meta_cache {
     }
 
     entry * lookup(decl const & d) {
-        if (!m_context || decl_params(d).size() == 0 || decl_params(d).size() > 16) return nullptr;
+        if (m_attempted && !m_context) return nullptr;
+        if (decl_params(d).size() == 0 || decl_params(d).size() > 16) return nullptr;
         auto it = m_entries.find(d.raw());
         if (it != m_entries.end()) return &it->second;
         if (m_entries.size() >= 8192) return nullptr;
@@ -598,6 +599,16 @@ struct sinter_meta_cache {
     void * tick(entry & e, entry * caller) {
         if (e.m_retry || (e.m_calls < threshold && ++e.m_calls == threshold)) {
             e.m_retry = false;
+            // Initializers can reenter the interpreter. Also remember a missing
+            // provider or failed allocation for the rest of this interpreter.
+            if (!m_attempted) {
+                m_attempted = true;
+                load_sinter_meta();
+                m_v2 = g_sinter_meta.load(std::memory_order_acquire);
+                m_api = m_v2 ? &m_v2->boxed : g_sinter_meta_v1.load(std::memory_order_acquire);
+                if (m_api) m_context = m_api->create();
+            }
+            if (!m_context) return nullptr;
             e.m_addr = m_v2 ? m_v2->compile_pair(m_context, e.m_decl.raw(), &e.m_raw)
                             : m_api->compile(m_context, e.m_decl.raw());
             // A previously rejected caller may now link this callee. Only a
@@ -609,6 +620,24 @@ struct sinter_meta_cache {
         return e.m_addr;
     }
 };
+
+// Lean.Environment.imports returns the direct imports of this elaboration.
+extern "C" obj_res l_Lean_Environment_imports___boxed(obj_arg env);
+
+// Do not start a JIT for a callback from a transitive import. Initializers
+// and linters often cross the call threshold in many short-lived interpreters.
+// A local or directly imported entry can still JIT any of its callees.
+// A registered or explicitly requested provider covers all entry points.
+static bool sinter_entry(elab_environment const & env, name const & fn) {
+    if (std::getenv("LEAN_SINTER_META_LIB") || g_sinter_meta.load(std::memory_order_acquire) ||
+        g_sinter_meta_v1.load(std::memory_order_acquire)) return true;
+    name mod(lean_get_imported_decl_module(env.to_obj_arg(), fn.to_obj_arg()));
+    if (mod.is_anonymous()) return true;
+    array_ref<object_ref> imports(l_Lean_Environment_imports___boxed(env.to_obj_arg()));
+    for (auto const & i : imports)
+        if (cnstr_get_ref_t<name>(i, 0) == mod) return true;
+    return false;
+}
 
 class interpreter {
     std::unique_ptr<sinter_meta_cache> m_sinter;
@@ -687,7 +716,7 @@ public:
             time_task t("interpretation", opts, fn);
             scope_trace_env scope_trace(env, opts);
             // the caches contain data from the Environment, so we cannot reuse them when changing it
-            interpreter interp(env, opts);
+            interpreter interp(env, opts, fn);
             flet<interpreter *> fl(g_interpreter, &interp);
             return f(interp);
         }
@@ -1419,15 +1448,11 @@ private:
         }
     }
 public:
-    explicit interpreter(elab_environment const & env, options const & opts) : m_env(env), m_opts(opts) {
+    explicit interpreter(elab_environment const & env, options const & opts, name const & fn) : m_env(env), m_opts(opts) {
         m_prefer_native = opts.get_bool(*g_interpreter_prefer_native, LEAN_DEFAULT_INTERPRETER_PREFER_NATIVE);
         auto disabled = std::getenv("LEAN_SINTER_DISABLE");
-        if (m_prefer_native && !(disabled && std::strcmp(disabled, "1") == 0)) {
-            load_sinter_meta();
-            auto v2 = g_sinter_meta.load(std::memory_order_acquire);
-            auto api = v2 ? &v2->boxed : g_sinter_meta_v1.load(std::memory_order_acquire);
-            if (api) m_sinter = std::make_unique<sinter_meta_cache>(api, v2);
-        }
+        if (m_prefer_native && !(disabled && std::strcmp(disabled, "1") == 0) && sinter_entry(env, fn))
+            m_sinter = std::make_unique<sinter_meta_cache>();
     }
 
     interpreter(interpreter const &) = delete;
