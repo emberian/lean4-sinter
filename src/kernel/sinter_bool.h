@@ -269,7 +269,7 @@ class quotation {
     // The graph ABI keeps every argument slot but reads neither type
     // annotations nor binder names. Rule RHSs are kernel-generated
     // telescopes over the motives, alternatives and constructor fields.
-    bool graph, compact, exact, rule_rhs = false;
+    bool compact, exact, rule_rhs = false;
     buffer<expr> locals;
     local_ctx ctx;
     name_generator fresh;
@@ -469,10 +469,9 @@ public:
     slab exprs;
     quotation(environment const & e, declarations const & prev, size_t closure_size, bool pair):
         env(e), sent(prev),
-        // Above 384 declarations the ordinary worker uses lazy SSA, which can
-        // misreduce Boolean checks over arrays. Use the graph evaluator
-        // there, keeping full telescopes until the large-closure cutoff.
-        graph(!pair && closure_size > 384), compact(!pair && closure_size > 2048),
+        // Full telescopes retain the layouts needed by lazy SSA. Only
+        // the compact format drops the types and keeps every argument.
+        compact(!pair && closure_size > 2048),
         exact(pair), checker(e) {}
     // The path is used only to decline subsequent probes. A negative
     // entry can never supply a Bool or populate the kernel WHNF cache.
@@ -499,7 +498,7 @@ public:
         // Neither the envelope nor any of its locals enters the declaration index.
         expr ty = mk_const(name("Bool"));
         decl.row(); decl.put(0);
-        decl.put(nm(name(exact ? "_sinterKernelOpen" : graph ? "_sinterKernelGraph" : "_sinterKernelGoal")));
+        decl.put(nm(name(exact ? "_sinterKernelOpen" : compact ? "_sinterKernelGraph" : "_sinterKernelGoal")));
         decl.put(0);
         if (!exact) need(name("Bool"));
         decl.put(ex(exact ? goal : ty,0,true)); decl.put(ex(rhs ? *rhs : goal)); decl.put(0); decl.put(0);
