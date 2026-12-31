@@ -13,6 +13,7 @@ public import Lean.Server.References
 public import Lean.Util.Profiler
 import Lean.Compiler.Options
 import Lean.Compiler.InitAttr  -- for `runInitAttrsForModules` on snapshot load
+import Lean.Elab.ParseImportsFast
 import Lean.Linter.PersistentLintLog
 import Lean.Util.ProfilerServer
 
@@ -285,6 +286,48 @@ private def preloadImports (names : String) : IO Unit := do
   finally
     searchPathRef.set path
 
+private def frontendOptions (opts : Options) (saveSnapshot : Bool) : Options :=
+  let opts := Lean.internal.cmdlineSnapshots.setIfNotSet opts (!saveSnapshot)
+  Elab.async.setIfNotSet opts true
+
+private def setupImports (setup : ModuleSetup) (header : ModuleHeader) (opts : Options)
+    (trustLevel : UInt32) (plugins : Array Plugin) : Language.Lean.SetupImportsResult :=
+  { trustLevel
+    package? := setup.package?
+    mainModuleName := setup.name
+    isModule := strictOr setup.isModule header.isModule
+    imports := setup.imports?.getD header.imports
+    plugins := plugins ++ setup.plugins
+    importArts := setup.importArts
+    opts := opts.mergeBy (fun _ _ hOpt => hOpt) setup.options.toOptions }
+
+-- Use Lake's fast parser for routing while IO.initializing is still true.
+-- The checkpoint and the actual frontend both check the full parser's result.
+@[export lean_sinter_plan]
+private def importPlan (file setupPath : System.FilePath) (overrides : Options)
+    (trustLevel : UInt32) : IO (Option Lean.Internal.ImportPlan) := do
+  let setup ← ModuleSetup.load setupPath
+  unless setup.dynlibs.isEmpty && setup.plugins.isEmpty do return none
+  let input ← IO.FS.readFile file
+  if input.startsWith "#lang" then return none
+  let header ← if ← IO.initializing then
+      parseImports' input file.toString
+    else do
+      let (stx, _, messages) ← Parser.parseHeader (Parser.mkInputContext input file.toString)
+      if messages.hasErrors then return none
+      pure (HeaderSyntax.toModuleHeader stx)
+  let s := setupImports setup header (frontendOptions overrides false) trustLevel #[]
+  if s.imports.isEmpty || s.imports.any (·.module.isAnonymous) || profiler.get s.opts ||
+      trace.profiler.isExporting s.opts then return none
+  let level := if s.isModule then
+    if Elab.inServer.get s.opts then OLeanLevel.server else .exported
+  else .private
+  return some {imports := s.imports, opts := s.opts, trustLevel, level, arts := s.importArts}
+
+@[export lean_sinter_prepare]
+private unsafe def prepareCheckpoint (plan : Lean.Internal.ImportPlan) : IO Bool :=
+  plan.prepare getRegularInitAttrModIdxs
+
 def runFrontend
     (input : String)
     (opts : Options)
@@ -304,26 +347,17 @@ def runFrontend
     : IO (Option Environment) := do
   let startTime := (← IO.monoNanosNow).toFloat / 1000000000
   let inputCtx := Parser.mkInputContext input fileName
-  -- default `cmdlineSnapshots` to true (not done as default value for API back-compat reasons)
-  -- except when full-snapshotting so that enough information for resumption is available
-  let opts := Lean.internal.cmdlineSnapshots.setIfNotSet opts incrSaveFileName?.isNone
-  -- default to async elaboration; see also `Elab.async` docs
-  let opts := Elab.async.setIfNotSet opts true
+  -- Keep all snapshots for full incremental saves. Enable async elaboration by default.
+  let opts := frontendOptions opts incrSaveFileName?.isSome
+  -- A setup file can change between dispatch and shellMain. Reject a newly
+  -- introduced library before loading any of its code into an inherited environment.
+  if setup?.any (!·.dynlibs.isEmpty) && (← Lean.Internal.hasImportCheckpoint) then
+    throw <| IO.userError "module libraries changed during import"
   let ctx := { inputCtx with }
   let setup stx := do
     if let some setup := setup? then
       liftM <| setup.dynlibs.forM Lean.loadDynlib
-      return .ok {
-        trustLevel
-        package? := setup.package?
-        mainModuleName := setup.name
-        isModule := strictOr setup.isModule stx.isModule
-        imports := setup.imports?.getD stx.imports
-        plugins := plugins ++ setup.plugins
-        importArts := setup.importArts
-        -- override cmdline options with setup options
-        opts := opts.mergeBy (fun _ _ hOpt => hOpt) setup.options.toOptions
-      }
+      return .ok (setupImports setup stx.toModuleHeader opts trustLevel plugins)
     else
       return .ok {
         imports := stx.imports

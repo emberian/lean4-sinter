@@ -2788,16 +2788,8 @@ private def checkImportConflicts (s : ImportState) (imports : Array Import)
         else if !subsumesInfo find? winner c then
           throwAlreadyImported s i₀ i dup.name
 
-/--
-Constructs environment from `importModulesCore` results.
-
-See also `importModules` for parameter documentation.
--/
-def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (trustLevel : UInt32 := 0)
-    (leakEnv loadExts : Bool) (level := OLeanLevel.private) (isModule := level != .private)
-    -- If true, prefer loading `.ir.sig` over `.ir` unless `import all`ed; used by leanir
-    (loadIRSig := false) :
-    IO Environment := do
+private def makeImportBase (s : ImportState) (imports : Array Import) (trustLevel : UInt32)
+    (leakEnv : Bool) (level : OLeanLevel) (isModule loadIRSig : Bool) : IO Environment := do
   let modules := s.moduleNames.filterMap (s.moduleNameMap[·]?)
   let moduleData ← modules.mapM fun mod => do
     let some data := mod.mainModule? |
@@ -2880,8 +2872,13 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
 
        Safety: There are no concurrent accesses to `env` at this point. -/
     env ← unsafe Runtime.markPersistent env
+  return env
+
+private def finishImport (base : Environment) (opts : Options) (leakEnv loadExts : Bool) :
+    IO Environment := do
+  let mut env := base
   if loadExts then
-    env ← finalizePersistentExtensions env moduleData opts
+    env ← finalizePersistentExtensions env env.header.moduleData opts
     if leakEnv then
       /- Ensure the final environment including environment extension states is
         marked persistent as documented.
@@ -2895,6 +2892,99 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
     opts
     realizeMapRef := (← IO.mkRef {})
   } }
+
+/--
+Constructs environment from `importModulesCore` results.
+
+See also `importModules` for parameter documentation.
+-/
+def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (trustLevel : UInt32 := 0)
+    (leakEnv loadExts : Bool) (level := OLeanLevel.private) (isModule := level != .private)
+    -- If true, prefer loading `.ir.sig` over `.ir` unless `import all`ed; used by leanir
+    (loadIRSig := false) :
+    IO Environment := do
+  let env ← makeImportBase s imports trustLevel leakEnv level isModule loadIRSig
+  finishImport env opts leakEnv loadExts
+
+/-- Exact import inputs for a single Linux compiler worker, before setting its main module. -/
+structure Internal.ImportPlan where
+  imports : Array Import
+  opts : Options
+  trustLevel : UInt32
+  level : OLeanLevel
+  arts : NameMap ImportArtifacts
+
+@[export lean_sinter_same_plan]
+def Internal.ImportPlan.matchesPlan (a b : ImportPlan) : Bool :=
+  let _ : BEq ImportArtifacts := ⟨fun x y => x.toArrays == y.toArrays⟩
+  a.level == b.level && a.trustLevel == b.trustLevel && a.imports == b.imports &&
+    a.opts == b.opts && a.opts.hasTrace == b.opts.hasTrace && a.arts.beq b.arts
+
+private structure ImportCheckpoint where
+  plan : Internal.ImportPlan
+  env : Environment
+  finalized : Bool
+  roots : NameMap System.FilePath
+  missingIR : Array System.FilePath
+
+private builtin_initialize checkpointRef : IO.Ref (Option ImportCheckpoint) ← IO.mkRef none
+
+def Internal.hasImportCheckpoint : BaseIO Bool := do
+  return (← checkpointRef.get).isSome
+
+-- The region reader checks file identities. Also check negative lookups and re-resolve
+-- package roots without the findOLean cache, as an earlier search entry can appear.
+@[export lean_sinter_valid_roots]
+private def validRoots : IO Bool := do
+  let some cp ← checkpointRef.get | return false
+  let sp ← searchPathRef.get
+  for (name, path) in cp.roots do
+    if (← sp.findRootWithExt "olean" name) != some path then return false
+  for p in cp.missingIR do
+    if ← p.pathExists then return false
+  return true
+
+/--
+Build the shared import state before the worker starts any threads. The caller must supply the
+complete initializer index and keep every imported region alive for the lifetime of the process.
+-/
+unsafe def Internal.ImportPlan.prepare (plan : ImportPlan)
+    (initModules : Environment → Array Nat) : IO Bool := do
+  let {imports, opts, trustLevel, level, arts} := plan
+  let (_, s) ← (importModulesCore (globalLevel := level) imports arts).run
+  let env ← makeImportBase s imports trustLevel true level (level != .private) false
+  let sp ← searchPathRef.get
+  let mut roots : NameMap System.FilePath := {}
+  let mut missingIR := #[]
+  for name in s.moduleNames do
+    if arts.contains name then continue
+    let root := name.getRoot
+    if !roots.contains root then
+      let some path ← sp.findRootWithExt "olean" root | throw <| IO.userError "import root disappeared"
+      roots := roots.insert root path
+    let base := modToFilePath (roots.find? root).get! name "olean"
+    let some mod := s.moduleNameMap[name]? | unreachable!
+    if mod.parts[0]?.any (·.2.filePath != base) ||
+        mod.irParts[0]?.any (·.2.filePath != base.withExtension "ir.sig") then
+      throw <| IO.userError "import root changed"
+    if mod.irParts.isEmpty && (level > .exported || mod.importAll || mod.needsIRTrans) then
+      missingIR := missingIR.push (base.withExtension "ir.sig")
+
+  -- Package initializers can start threads, observe the PID or perform IO. In that case
+  -- share only the base and run the extension pass once in each leaf after runtime startup.
+  let lib ← getLibDir (← getBuildDir)
+  -- Explicit opt-in for external libraries whose initializers are deterministic,
+  -- synchronous and safe to inherit across fork. Never assume this for project artifacts.
+  let shared := ((← IO.getEnv "LAKE_SINTER_SHARED_INIT_PATH").map System.SearchPath.parse).getD []
+  let finalized := (initModules env).all fun idx => Id.run do
+    let name := s.moduleNames[idx]!
+    if arts.contains name then return false
+    let some path := roots.find? name.getRoot | return false
+    return (path == lib && [`Init, `Std, `Lean].contains name.getRoot) ||
+      (path.isAbsolute && shared.contains path)
+  let env ← if finalized then withImporting (finishImport env opts true true) else pure env
+  checkpointRef.set (some {plan, env, finalized, roots, missingIR})
+  return finalized
 
 /--
 Creates environment object from given imports.
@@ -2922,6 +3012,13 @@ def importModules (imports : Array Import) (opts : Options) (trustLevel : UInt32
   for imp in imports do
     if imp.module matches .anonymous then
       throw <| IO.userError "import failed, trying to import module with anonymous name"
+  if let some cp ← checkpointRef.get then
+    checkpointRef.set none
+    unless leakEnv && loadExts && plugins.isEmpty &&
+        cp.plan.matchesPlan {imports, opts, trustLevel, level, arts} do
+      throw <| IO.userError "module setup changed during import"
+    if cp.finalized then return cp.env
+    return ← withImporting (finishImport cp.env opts true true)
   withImporting do
     plugins.forM fun {path, initFn?} => Lean.loadPlugin path initFn?
     let (_, s) ← importModulesCore (globalLevel := level) imports arts |>.run

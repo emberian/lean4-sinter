@@ -65,3 +65,88 @@ cmp lazy.c .lake/build/ir/A.c
 echo '#check missingJobDeclaration' >> B.lean
 if "$lake" build B > failed.log 2>&1; then exit 1; fi
 grep -q 'missingJobDeclaration' failed.log
+
+# Keep one build server alive across setup changes and artifact replacements.
+export LEAN_PATH="$PWD/shadow:$PWD"
+unset LAKE_SINTER_SHARED_INIT_PATH
+export LAKE_SINTER_CHECKPOINTS=on
+lean="$root/bin/lean"
+client="$root/bin/lean-sinter-client"
+coproc server { exec "$lean" --sinter-zygote "$dir/socket" --preload-imports Init 2>server.log; }
+pid=$server_PID
+trap 'kill "$pid" 2>/dev/null || true; rm -rf "$dir"' EXIT
+read -r ready <&"${server[0]}"
+test "$ready" = READY
+compile() {
+    "$client" "$dir/socket" "$lean" "$1.lean" -o "$1.olean" --setup "$1.json" "${@:2}"
+}
+setup() {
+    printf '{"name":"%s","isModule":false,"options":{%s},"plugins":[],"dynlibs":[],"importArts":{%s}}\n' \
+        "$1" "${2-}" "${3-}" > "$1.json"
+}
+echo 'def base := 10' > Base.lean
+"$lean" Base.lean -o Base.olean
+echo 'import Base' > Hub.lean
+"$lean" Hub.lean -o Hub.olean
+for mod in Left Right; do
+    setup "$mod"
+    printf 'import Hub\nprivate def val := base\n#eval val\n' > "$mod.lean"
+    test "$(compile "$mod")" = 10
+    "$lean" "$mod.lean" --setup "$mod.json" -o fresh.olean >/dev/null
+    cmp "$mod.olean" fresh.olean
+done
+test "$(grep -c 'checkpoint finalized' server.log)" -eq 1
+grep -q 'checkpoint hit' server.log
+# Options outside the ordinary Lake command take the direct path.
+test "$(compile Right -t0)" = 10
+test "$(grep -c 'checkpoint hit' server.log)" -eq 1
+echo 'def base := 20' > Base.lean
+"$lean" Base.lean -o new.olean
+touch -r Base.olean new.olean
+mv new.olean Base.olean
+test "$(compile Right)" = 20
+grep -q 'checkpoint stale' server.log
+# The old files can stay intact while resolution of their package root changes.
+test "$(compile Left)" = 20
+mkdir shadow
+echo 'def base := 30' > Base.lean
+"$lean" Base.lean -o shadow/Base.olean
+test "$(compile Left)" = 30
+test "$(grep -c 'checkpoint stale' server.log)" -eq 2
+setup Right '"autoImplicit":false'
+echo 'def hidden (x : α) := x' >> Right.lean
+if compile Right > opts.log 2>&1; then exit 1; fi
+grep -q 'α' opts.log
+setup Right '' '"Base":[["absent.olean"],[]]'
+if compile Right > missing.log 2>&1; then exit 1; fi
+grep -q 'absent.olean' missing.log
+
+# Split modules include server, private and IR dependencies.
+printf 'module\npublic def part := 7\n' > Split.lean
+"$lean" Split.lean -o Split.olean
+setup ReadPart
+printf 'import Split\n#eval part\n' > ReadPart.lean
+test "$(compile ReadPart)" = 7
+touch Split.ir
+test "$(compile ReadPart)" = 7
+test "$(grep -c 'checkpoint stale' server.log)" -eq 3
+
+# An imported initializer has per-process effects and can require libuv.
+cat > Active.lean <<'LEAN'
+initialize do
+  let out ← IO.Process.output {cmd := "/bin/echo", args := #["ran"]}
+  IO.FS.withFile "effects" .append fun h => h.putStr out.stdout
+LEAN
+"$lean" Active.lean -o Active.olean
+: > effects
+for mod in One Two; do
+    setup "$mod"
+    echo 'import Active' > "$mod.lean"
+    compile "$mod"
+done
+test "$(wc -l < effects)" -eq 2
+grep -q 'checkpoint deferred' server.log
+kill "$pid"
+wait "$pid"
+trap 'rm -rf "$dir"' EXIT
+test ! -e "$dir/socket"

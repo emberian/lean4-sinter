@@ -507,11 +507,18 @@ public def Workspace.runBuild
         withBuildService worker #["decide-daemon", "--socket", socket.toString] #[] act
       else act false
     withDaemon fun started => do
+      -- Pay the native decision startup cost only for larger reductions.
+      -- The compiler reads this once during kernel initialization.
+      let fuel := (← IO.getEnv "LEAN_SINTER_FUEL").getD "65536"
       let withCompiler := fun (act : Bool → IO α) =>
-        if zygote then
+        if zygote then do
+          -- "auto" admits repeated headers, "on" also retains first uses, and
+          -- "off" keeps the compiler server without any environment checkpoints.
+          let mode := (← IO.getEnv "LAKE_SINTER_CHECKPOINTS").getD "auto"
           withBuildService install.lean
             #["--sinter-zygote", jobs.toString, "--preload-imports", "Init"]
-            #[("LEAN_PATH", ws.leanPath.toString)] act
+            #[("LEAN_PATH", ws.leanPath.toString), ("LAKE_SINTER_CHECKPOINTS", mode),
+              ("LEAN_SINTER_FUEL", fuel)] act
         else act false
       withCompiler fun ready => do
         unless started || ready do return ← ws.runBuildCore build cfg
@@ -519,8 +526,9 @@ public def Workspace.runBuild
         -- Lake process must never see each other's launchers.
         let launcher := dir / "lean"
         let exportSocket := if started then s!"export LEAN_SINTER_SOCKET={shellArg socket}\n" else ""
+        let exportFuel := if ready then "export LEAN_SINTER_FUEL=${LEAN_SINTER_FUEL-65536}\n" else ""
         let clientArgs := if ready then s!"{shellArg client} {shellArg jobs} " else ""
-        IO.FS.writeFile launcher s!"#!/bin/sh\n{exportSocket}exec {clientArgs}{shellArg install.lean} \"$@\"\n"
+        IO.FS.writeFile launcher s!"#!/bin/sh\n{exportSocket}{exportFuel}exec {clientArgs}{shellArg install.lean} \"$@\"\n"
         IO.setAccessRights launcher {user := {read := true, execution := true}}
         let env := {ws.lakeEnv with lean := {install with lean := launcher}}
         let localWs : Workspace := {ws with lakeEnv := env}
