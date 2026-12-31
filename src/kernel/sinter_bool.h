@@ -6,6 +6,7 @@ Optional Linux resident reducer. This header is private to type_checker.cpp.
 #include <cstdio>
 #include <string>
 #if defined(__linux__) && defined(__x86_64__)
+#include <atomic>
 #include <cerrno>
 #include <climits>
 #include <cstdlib>
@@ -539,7 +540,22 @@ class worker {
     int fd = -1;
     pid_t pid = -1;
 
+    // Pin just Environment.constants (its first object field). Two environments
+    // may differ only in diagnostics or extensions. Owning the map rules out
+    // address reuse and in-place mutation while this session relies on it.
+    object_ref constants;
+    std::atomic<object *> last{nullptr};
+    static object * key(environment const & env) { return cnstr_get(env.raw(), 0); }
+    void remember(environment const & env) {
+        auto map = key(env);
+        if (map == constants.raw()) return;
+        mark_mt(map);
+        constants = object_ref(map, true);
+        last.store(map, std::memory_order_relaxed);
+    }
     void stop() {
+        last.store(nullptr, std::memory_order_relaxed);
+        constants = object_ref();
         sent.clear(); audited.clear();
         if (fd >= 0) close(fd);
         if (pid > 0) {
@@ -553,13 +569,15 @@ class worker {
         fd = -1;
         pid = -1;
     }
-    bool start(char const * path) {
+    bool start(char const * path, bool pair) {
         int ends[2];
         if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends)) return false;
         posix_spawn_file_actions_t act;
         bool init = posix_spawn_file_actions_init(&act) == 0;
-        char arg[] = "decide-worker";
-        char * argv[] = {const_cast<char *>(path), arg, nullptr};
+        // Legacy workers use ! for a transport failure. A distinct command
+        // prevents interpreting such failures as a negative conversion.
+        char closed[] = "decide-worker", pairs[] = "decide-pair-worker";
+        char * argv[] = {const_cast<char *>(path), pair ? pairs : closed, nullptr};
         pid_t child;
         bool ok = init && ends[0] > 2 && ends[1] > 2 &&
             !posix_spawn_file_actions_adddup2(&act, ends[1], STDIN_FILENO) &&
@@ -619,6 +637,12 @@ class worker {
     }
 public:
     ~worker() { stop(); }
+    void advance(environment const & parent, environment const & child) {
+        if (last.load(std::memory_order_relaxed) != key(parent)) return;
+        // Missing a concurrent update only costs a revalidation on the next query.
+        std::unique_lock<std::mutex> guard(lock, std::try_to_lock);
+        if (guard && constants.raw() == key(parent)) remember(child);
+    }
     void reset() {
         std::lock_guard<std::mutex> guard(lock);
         blocked.clear();
@@ -629,11 +653,13 @@ public:
         std::lock_guard<std::mutex> guard(lock);
         using namespace std::chrono;
         auto startTime = steady_clock::now();
-        // Same spelling in a sibling environment need not mean the same
-        // declaration. Retain the original object to rule out address reuse.
-        for (auto const & [n,d] : audited) {
-            auto now = env.find(n);
-            if (!now || now->raw() != d.raw()) { stop(); break; }
+        // Siblings and unchecked changes have no ancestry guarantee.
+        if (constants.raw() != key(env)) {
+            for (auto const & [n,d] : audited) {
+                auto now = env.find(n);
+                if (!now || now->raw() != d.raw()) { stop(); break; }
+            }
+            if (!audited.empty()) remember(env);
         }
         if (refusedBefore(env,e) || (rhs && refusedBefore(env,*rhs)))
             throw refused{blocked.front().get_name()};
@@ -659,10 +685,10 @@ public:
         if (trace) std::fprintf(stderr,"sinter: %ssend decls=%zu nodes=%u bytes=%zu quote_us=%lld audited=%zu\n",
             rhs ? "open " : "",q.added.size(),q.exprs.count,rq.size(),
             (long long)duration_cast<microseconds>(encoded-startTime).count(),a.added.size());
-        if (fd < 0 && !start(path)) return -1;
+        if (fd < 0 && !start(path, rhs != nullptr)) return -1;
         char reply[5];
         if (!exchange(rq,reply) || reply[0] != 'R' || reply[1] != '2' || reply[3] != '\n' ||
-            (reply[2] != '?' && (rhs ? reply[2] != '=' : (reply[2] != '0' && reply[2] != '1')))) {
+            (reply[2] != '?' && (rhs ? (reply[2] != '=' && reply[2] != '!') : (reply[2] != '0' && reply[2] != '1')))) {
             if (trace) std::fprintf(stderr, "sinter: worker refusal or malformed reply\n");
             stop();
             return -1;
@@ -673,15 +699,17 @@ public:
         sent.merge(q.added);
         for (auto const & [n,d] : a.added) mark_mt(d.raw());
         audited.merge(a.added);
+        remember(env);
         // R2? commits the declaration delta, but supplies no conversion.
         if (reply[2] == '?') {
             if (trace) std::fprintf(stderr, "sinter: worker declined query, retained table\n");
             return -1;
         }
         if (rhs) {
-            if (trace) std::fprintf(stderr, "sinter: open equal worker_us=%lld\n",
+            bool equal = reply[2] == '=';
+            if (trace) std::fprintf(stderr, "sinter: open %s worker_us=%lld\n", equal ? "equal" : "different",
                 (long long)duration_cast<microseconds>(steady_clock::now()-encoded).count());
-            return 1;
+            return equal;
         }
         int answer = reply[2] - '0';
         if (trace) std::fprintf(stderr, "sinter: native worker_us=%lld bool=%d\n",
@@ -696,6 +724,13 @@ static worker & resident(bool open) {
     return open ? pairs : closed;
 }
 #endif
+
+void on_extension(environment const & parent, environment const & child) {
+#if defined(__linux__) && defined(__x86_64__)
+    resident(false).advance(parent, child);
+    resident(true).advance(parent, child);
+#endif
+}
 
 // Compacted objects are not kept alive by a constant_info reference.
 // Drop both workers' environments and all local references before unmapping.

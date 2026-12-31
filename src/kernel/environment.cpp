@@ -17,6 +17,7 @@ Author: Leonardo de Moura
 #include "kernel/quot.h"
 
 namespace lean {
+namespace sinter { void on_extension(environment const &, environment const &); }
 extern "C" object* lean_environment_add(object*, object*);
 extern "C" object* lean_environment_find(object*, object*);
 extern "C" object* lean_environment_mark_quot_init(object*);
@@ -294,7 +295,11 @@ extern "C" LEAN_EXPORT object * lean_add_decl(object * env, size_t max_heartbeat
     scope_max_rec_depth s2(max_rec_depth);
     scope_cancel_tk s3(is_scalar(opt_cancel_tk) ? nullptr : cnstr_get(opt_cancel_tk, 0));
     return catch_kernel_exceptions<environment>([&]() {
-            return environment(env).add(declaration(decl, true));
+            environment parent(env);
+            environment result = parent.add(declaration(decl, true));
+            // Only checked additions guarantee that existing names are preserved.
+            sinter::on_extension(parent, result);
+            return result;
         });
 }
 

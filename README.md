@@ -32,9 +32,9 @@ Targets with `supportInterpreter`, custom link objects, libraries or link flags 
 
 ## Kernel conversion and replay
 
-**Kernel trust.** The installed `lean` accepts successful replies from its bundled `providers/bin/sinterc` for eligible conversions. An executable selected through `LEAN_SINTER_WORKER` can settle conversions only if it resolves to that provider. This makes the worker and its code generator part of the trusted base. A refusal or malformed reply returns control to Lean. Set `LEAN_SINTER_RECHECK=1` or `LEAN_SINTER_TRUST_WORKER=0` for full kernel reduction. For independent replay, run `lake +sinter env leanchecker --fresh MyProject.Root` with the module name from your project. The checker verifies replies by default.
+**Kernel trust.** Both `lean` and `leanchecker` use successful conversion results from the bundled `providers/bin/sinterc` directly. The worker and its code generator are part of the trusted base. The kernel checks the provider’s real path relative to the running executable. An unbundled path, refusal or malformed reply leaves conversion to Lean. Set `LEAN_SINTER_WORKER=off` to disable the worker. Run `lake +sinter env leanchecker --fresh MyProject.Root` to replay a module and its imports.
 
-The kernel first tries a bounded local reduction. For expensive comparisons against a Boolean literal, it checks the declaration dependencies and sends the closed expression to a resident `sinterc decide-worker`. Open expressions use a separate session that checks equality of both normal forms. Before Lean unmaps a module, it clears both workers' cached references.
+The kernel first tries a bounded local reduction. For expensive comparisons against a Boolean literal, it checks the declaration dependencies and sends the closed expression to a resident `sinterc decide-worker`. Other expensive comparisons use a separate session for exact terms. Matching readbacks establish equality. Distinct literals or distinct constructors of the same data type establish inequality. A difference between neutral terms is inconclusive. Before Lean unmaps a module, it clears both workers' cached references.
 
 ## Metaprograms and tactics
 
@@ -91,9 +91,7 @@ These settings are optional.
 |---|---|---|
 | `LAKE_SINTER_BACKEND` | enabled | Set `off` to use the stock executable builder |
 | `LEAN_NUM_THREADS` | Hardware concurrency | Number of jobs requested from `sinterc` |
-| `LEAN_SINTER_WORKER` | `<toolchain>/providers/bin/sinterc` | Absolute worker path. Substitutes are available only in diagnostic mode. Use `off` to disable the worker and direct executable builds |
-| `LEAN_SINTER_TRUST_WORKER` | `1` in the Lean launcher, `0` in the checker | Set `0` to recompute worker results in the kernel |
-| `LEAN_SINTER_RECHECK` | unset | Set `1` to require kernel verification even when worker trust is enabled |
+| `LEAN_SINTER_WORKER` | `<toolchain>/providers/bin/sinterc` | Only the bundled provider can settle kernel conversions. Use `off` to disable the worker and direct executable builds |
 | `LEAN_SINTER_FUEL` | `512` closed, `16384` open, `65536` in `leanchecker` | Local reduction budget before consulting `sinterc decide-worker` |
 | `LEAN_SINTER_TRACE` | unset | Set `1` to log kernel worker hits, byte sizes, microseconds, and refusals to `stderr` |
 | `LEAN_SINTER_DISABLE` | unset | Set `1` to disable automatic `libsinter_meta_jit.so` loading in `ir_interpreter.cpp` |

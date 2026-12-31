@@ -5,7 +5,6 @@ Released under Apache 2.0 license as described in the file LICENSE.
 Author: Leonardo de Moura
 */
 #pragma once
-#include <unordered_set>
 #include <memory>
 #include <utility>
 #include <algorithm>
@@ -16,6 +15,7 @@ Author: Leonardo de Moura
 #include "kernel/environment.h"
 #include "kernel/local_ctx.h"
 #include "kernel/expr_maps.h"
+#include "kernel/type_checker_cache.h"
 
 namespace lean {
 /** \brief Lean Type Checker. It can also be used to infer types, check whether a
@@ -23,13 +23,13 @@ namespace lean {
 class type_checker {
 public:
     class state {
-        typedef expr_map<expr> infer_cache;
-        typedef lean::unordered_set<expr_pair, expr_pair_hash, expr_pair_eq> expr_pair_set;
+        using infer_cache = type_checker_cache<expr>;
+        using expr_pair_set = type_checker_cache<expr, true>;
         environment               m_env;
         name_generator            m_ngen;
         infer_cache               m_infer_type[2];
-        expr_map<expr>            m_whnf_core;
-        expr_map<expr>            m_whnf;
+        infer_cache               m_whnf_core;
+        infer_cache               m_whnf;
         /* Positive and negative caches for `is_def_eq`. Since kernel expressions contain no
            metavariables and free variables are globally unique with fixed types, the result of
            `is_def_eq` is a function of its two arguments, so both results can be cached and shared
@@ -39,7 +39,9 @@ public:
            depend on evaluation order. */
         expr_pair_set             m_success;
         expr_pair_set             m_failure;
-        expr_map<expr>            m_unfold;
+        infer_cache               m_unfold;
+        type_checker_cache<bool>  m_is_prop;
+        optional<constant_info>   m_constants[32];
         friend type_checker;
     public:
         state(environment const & env);
@@ -63,10 +65,11 @@ private:
     names const *             m_lparams;
 
     expr ensure_sort_core(expr e, expr const & s);
-    expr ensure_pi_core(expr e, expr const & s);
+    expr ensure_pi_core(expr e, expr const & app, size_t suffix);
     void check_level(level const & l);
     expr infer_fvar(expr const & e);
     expr infer_lit(expr const & e);
+    optional<constant_info> const & find_constant(name const & n) const;
     expr infer_constant(expr const & e, bool infer_only);
     expr infer_lambda(expr const & e, bool infer_only);
     expr infer_pi(expr const & e, bool infer_only);
