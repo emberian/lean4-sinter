@@ -1338,9 +1338,14 @@ void initialize_type_checker() {
     g_sinter_path = path && *path == '/' ? path : "";
     char const * trust = std::getenv("LEAN_SINTER_TRUST_WORKER");
     char const * recheck = std::getenv("LEAN_SINTER_RECHECK");
-    g_sinter_trust_worker = trust && trust[0] == '1' && trust[1] == 0 &&
-        !(recheck && recheck[0] == '1' && recheck[1] == 0);
     g_sinter_trace = getenv("LEAN_SINTER_TRACE") != nullptr;
+    g_sinter_trust_worker = (!trust || (trust[0] == '1' && trust[1] == 0)) &&
+        !(recheck && recheck[0] == '1' && recheck[1] == 0);
+    if (g_sinter_trust_worker && !g_sinter_path.empty()) {
+        g_sinter_path = sinter::bundled_worker(path);
+        if (g_sinter_path.empty() && g_sinter_trace)
+            std::fprintf(stderr, "sinter: refusing unbundled worker\n");
+    }
     auto budget = [](unsigned steps) {
         return static_cast<unsigned>(std::min<size_t>(65536, read_nat_size_env("LEAN_SINTER_FUEL", steps)));
     };

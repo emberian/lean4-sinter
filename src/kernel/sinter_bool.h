@@ -7,6 +7,8 @@ Optional Linux resident reducer. This header is private to type_checker.cpp.
 #include <string>
 #if defined(__linux__) && defined(__x86_64__)
 #include <cerrno>
+#include <climits>
+#include <cstdlib>
 #include <csignal>
 #include <limits>
 #include <mutex>
@@ -36,6 +38,20 @@ static bool ground(expr const & e) {
 }
 
 #if defined(__linux__) && defined(__x86_64__)
+// Only the provider shipped with this executable may settle conversions.
+// Resolve the executable independently of argv, PATH and LEAN_SYSROOT.
+// Always spawn the installation path, never a caller-controlled alias.
+static std::string bundled_worker(char const * requested) {
+    char exe[PATH_MAX], provider[PATH_MAX], actual[PATH_MAX];
+    if (!realpath("/proc/self/exe", exe)) return {};
+    std::string path(exe);
+    path.resize(path.rfind('/'));
+    path += "/../providers/bin/sinterc";
+    if (!realpath(path.c_str(), provider) || !realpath(requested, actual) ||
+        std::string(provider) != actual) return {};
+    return path;
+}
+
 using word = uint32_t;
 struct unsupported {};
 struct refused { name reason; };
@@ -573,7 +589,12 @@ class worker {
         }
         return true;
     }
-    bool exchange(std::string const & rq, char * reply, size_t nr) {
+    bool exchange(std::string const & rq, char (&reply)[5]) {
+        // There is exactly one outstanding request. Reject unsolicited data
+        // both before sending and past the four bytes of the answer.
+        char extra;
+        if (recv(fd, &extra, 1, MSG_PEEK | MSG_DONTWAIT) != -1 || errno != EAGAIN)
+            return false;
         using namespace std::chrono;
         auto until = steady_clock::now() + seconds(30);
         auto wait = [&](short events) {
@@ -587,12 +608,12 @@ class worker {
             if (r <= 0) return false;
             i += r;
         }
-        while (nr) {
+        for (size_t i = 0; i < 4;) {
             if (!wait(POLLIN)) return false;
-            auto r = recv(fd,reply,nr,MSG_DONTWAIT);
-            if (r <= 0) return false;
-            if (nr == 4 && reply[0] != 'R') return false;
-            nr -= r; reply += r;
+            auto r = recv(fd, reply + i, sizeof(reply) - i, MSG_DONTWAIT);
+            if (r <= 0 || reply[0] != 'R') return false;
+            i += r;
+            if (i > 4) return false;
         }
         return true;
     }
@@ -639,8 +660,8 @@ public:
             rhs ? "open " : "",q.added.size(),q.exprs.count,rq.size(),
             (long long)duration_cast<microseconds>(encoded-startTime).count(),a.added.size());
         if (fd < 0 && !start(path)) return -1;
-        char reply[4];
-        if (!exchange(rq,reply,4) || reply[0] != 'R' || reply[1] != '2' || reply[3] != '\n' ||
+        char reply[5];
+        if (!exchange(rq,reply) || reply[0] != 'R' || reply[1] != '2' || reply[3] != '\n' ||
             (reply[2] != '?' && (rhs ? reply[2] != '=' : (reply[2] != '0' && reply[2] != '1')))) {
             if (trace) std::fprintf(stderr, "sinter: worker refusal or malformed reply\n");
             stop();
