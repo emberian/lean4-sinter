@@ -2906,6 +2906,49 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
   let env ← makeImportBase s imports trustLevel leakEnv level isModule loadIRSig
   finishImport env opts leakEnv loadExts
 
+private structure ImportPrefix where
+  imports : Array Import
+  roots : Array Name
+  lib : System.FilePath
+  state : ImportState
+  claim : BaseIO Bool
+
+private builtin_initialize importPrefixRef : IO.Ref (Option ImportPrefix) ← IO.mkRef none
+
+/-- Preload private toolchain imports. The host must atomically validate and transfer
+all preloaded regions before returning true from `claim`. -/
+unsafe def Internal.preloadImportPrefix (imports : Array Import)
+    (claim : BaseIO Bool) : IO Unit := do
+  let (_, state) ← (importModulesCore imports).run
+  let lib ← getLibDir (← getBuildDir)
+  let mut roots := #[]
+  for name in state.moduleNames do
+    let root := name.getRoot
+    let some builtin := #[`Init, `Std, `Lean].find? (· == root) | return
+    unless roots.contains builtin do roots := roots.push builtin
+    let base := modToFilePath lib name "olean"
+    let some mod := state.moduleNameMap[name]? | return
+    -- Leave negative lookups to the ordinary importer.
+    unless mod.parts[0]?.any (·.2.filePath == base) &&
+        mod.irParts[0]?.any (·.2.filePath == base.withExtension "ir.sig") do return
+  -- An earlier import may have consumed and freed individual regions. Keep
+  -- the state opaque until the host has confirmed that all are still ours.
+  let state ← Runtime.markPersistent state
+  importPrefixRef.set (some {imports, roots, lib, state, claim})
+
+private def takeImportPrefix (imports : Array Import) (level : OLeanLevel)
+    (arts : NameMap ImportArtifacts) : IO ImportState := do
+  unless level == .private do return default
+  let some p ← importPrefixRef.swap none | return default
+  unless imports.extract 0 p.imports.size == p.imports do return default
+  for (name, _) in arts do
+    if p.roots.contains name.getRoot then return default
+  let sp ← searchPathRef.get
+  for root in p.roots do
+    unless (← sp.findRootWithExt "olean" root) == some p.lib do return default
+  unless ← p.claim do return default
+  return p.state
+
 /-- Exact import inputs for a single Linux compiler worker, before setting its main module. -/
 structure Internal.ImportPlan where
   imports : Array Import
@@ -2951,7 +2994,8 @@ complete initializer index and keep every imported region alive for the lifetime
 unsafe def Internal.ImportPlan.prepare (plan : ImportPlan)
     (initModules : Environment → Array Nat) : IO Bool := do
   let {imports, opts, trustLevel, level, arts} := plan
-  let (_, s) ← (importModulesCore (globalLevel := level) imports arts).run
+  let initial ← takeImportPrefix imports level arts
+  let (_, s) ← (importModulesCore (globalLevel := level) imports arts).run initial
   let env ← makeImportBase s imports trustLevel true level (level != .private) false
   let sp ← searchPathRef.get
   let mut roots : NameMap System.FilePath := {}
@@ -3021,7 +3065,10 @@ def importModules (imports : Array Import) (opts : Options) (trustLevel : UInt32
     return ← withImporting (finishImport cp.env opts true true)
   withImporting do
     plugins.forM fun {path, initFn?} => Lean.loadPlugin path initFn?
-    let (_, s) ← importModulesCore (globalLevel := level) imports arts |>.run
+    let initial ← if leakEnv && loadExts && plugins.isEmpty then
+      takeImportPrefix imports level arts
+    else pure default
+    let (_, s) ← (importModulesCore (globalLevel := level) imports arts).run initial
     finalizeImport (leakEnv := leakEnv) (loadExts := loadExts) (level := level)
       s imports opts trustLevel
 

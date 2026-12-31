@@ -412,6 +412,7 @@ struct mapped_part {
 using region_map = std::unordered_map<std::string, mapped_part>;
 static region_map * regions;
 static bool preloading;
+static size_t preloaded_count;
 static std::mutex region_mutex;
 extern "C" lean_object * __real_lean_compacted_region_read(lean_object *, lean_object *);
 extern "C" lean_object * __wrap_lean_compacted_region_read(lean_object * path, lean_object * deps) {
@@ -452,7 +453,24 @@ extern "C" lean_object * __wrap_lean_compacted_region_read(lean_object * path, l
     return __real_lean_compacted_region_read(path, deps);
 }
 
-extern "C" lean_object * lean_sinter_preload_imports(lean_object *);
+// The importer may claim the complete toolchain prefix instead of replaying
+// its dependency traversal. Never hand out a region twice in the same child.
+static lean_object * claim_prefix(lean_object *) {
+    std::lock_guard<std::mutex> lock(region_mutex);
+    if (regions->size() != preloaded_count) return box(0);
+    for (auto const & [name, part] : *regions)
+        if (!part.stamp.matches(name.c_str())) return box(0);
+    for (auto const & [name, part] : *regions) {
+        if (recording) recording->emplace_back(name, part.stamp);
+        lean_dec(part.result);
+    }
+    if (recording && getenv("LEAN_SINTER_ZYGOTE_TRACE"))
+        std::cerr << "sinter-zygote: prefix hit " << regions->size() << " parts\n";
+    regions->clear();
+    return box(1);
+}
+
+extern "C" lean_object * lean_sinter_preload_imports(lean_object *, lean_object *);
 
 bool single_threaded() {
     DIR * dir = opendir("/proc/self/task");
@@ -641,6 +659,19 @@ struct candidate {
     timer::time_point deadline;
 };
 
+void preload_regions(char const * imports, bool trace) {
+    if (!imports || !*imports) return;
+    regions = new region_map;
+    preloading = true;
+    auto r = lean_sinter_preload_imports(lean_mk_string(imports),
+        lean_alloc_closure(reinterpret_cast<void *>(claim_prefix), 1, 0));
+    if (!lean_io_result_is_ok(r)) _exit(1);
+    lean_dec(r);
+    preloading = false;
+    preloaded_count = regions->size();
+    if (trace) std::cerr << "sinter-zygote: mapped " << regions->size() << " parts\n";
+}
+
 struct compiler_server {
     sigset_t mask, original;
     int events, listener, control;
@@ -653,6 +684,7 @@ struct compiler_server {
     std::set<pid_t> checkpoints;
     dependencies files;
     unsigned served = 0;
+    char const * pending_imports = nullptr;
 
     void close_inherited() {
         close(events);
@@ -757,6 +789,14 @@ struct compiler_server {
         bool cache = !key && (eager || (mode && !strcmp(mode, "auto")));
         for (;;) {
             if (draining && clients.empty()) break;
+            // Start the first Lake job from the small initial image. The
+            // single-threaded parent prepares mappings for later jobs while
+            // that child runs the ordinary importer in its own address space.
+            if (pending_imports && (served || !checkpoints.empty())) {
+                preload_regions(pending_imports, trace);
+                if (!single_threaded()) _exit(1);
+                pending_imports = nullptr;
+            }
             std::vector<pollfd> fds{{control, POLLIN, 0}, {events, POLLIN, 0},
                 {draining ? -1 : listener, POLLIN, 0}};
             for (auto & [_, fd] : clients) fds.push_back({fd, 0, 0});
@@ -925,21 +965,15 @@ struct zygote_endpoint {
 void serve_zygote(zygote_endpoint & ep, char const * path, char const * imports, job_request & job) {
     bool trace = getenv("LEAN_SINTER_ZYGOTE_TRACE");
     preload_provider();
-    if (imports && *imports) {
-        regions = new region_map;
-        preloading = true;
-        auto r = lean_sinter_preload_imports(lean_mk_string(imports));
-        if (!lean_io_result_is_ok(r)) _exit(1);
-        lean_dec(r);
-        preloading = false;
-        if (trace) std::cerr << "sinter-zygote: mapped " << regions->size() << " parts\n";
-    }
+    bool defer_imports = ep.control >= 0;
+    if (!defer_imports) preload_regions(imports, trace);
     if (!single_threaded()) {
         std::cerr << "sinter-zygote: refusing to fork a multithreaded process\n";
         _exit(1);
     }
     if (ep.control < 0) ep.open(path);
     compiler_server server{ep.mask, ep.original, ep.events, ep.listener, ep.control, trace, path};
+    if (defer_imports) server.pending_imports = imports;
     server.serve(job);
 }
 }

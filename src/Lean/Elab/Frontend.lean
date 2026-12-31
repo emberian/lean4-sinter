@@ -271,7 +271,7 @@ private def setMainModule (snap : Language.Lean.InitialSnapshot) (m : Name) :
 /-- Populate the Linux compiler's region cache from the immutable toolchain only.
 No package search paths, extension initializers or per-module options enter the parent. -/
 @[export lean_sinter_preload_imports]
-private def preloadImports (names : String) : IO Unit := do
+private unsafe def preloadImports (names : String) (claim : BaseIO Bool) : IO Unit := do
   let path ← searchPathRef.get
   try
     searchPathRef.set (← getBuiltinSearchPath (← getBuildDir))
@@ -282,7 +282,10 @@ private def preloadImports (names : String) : IO Unit := do
           s.toList.all (fun c => c.isAlphanum || c == '.' || c == '_') do
         throw <| IO.userError s!"unsupported toolchain import '{s}'"
       imports := imports.push {module := name : Import}
-    discard <| (importModulesCore imports).run
+    -- Match both implicit imports emitted by HeaderSyntax.imports.
+    if imports == #[{module := `Init : Import}] then
+      imports := imports.push {module := `Init, isMeta := true}
+    Lean.Internal.preloadImportPrefix imports claim
   finally
     searchPathRef.set path
 

@@ -48,7 +48,10 @@ if grep -qE 'sinter-zygote: (mapped|fork) ' current.log; then
 fi
 echo 'def a := 43' > A.lean
 "$lake" build -v > changed.log 2>&1
-grep -q 'sinter-zygote: fork' changed.log
+# A singleton must not wait for the compiler's speculative preloads.
+awk '/sinter-zygote: fork / { forked = 1 }
+     /sinter-zygote: mapped / { seen = 1; if (!forked) exit 1 }
+     END { if (!seen || !forked) exit 1 }' changed.log
 grep -q '45' changed.log
 "$lake" build --no-build
 "$lake" build +C:ltar
@@ -120,6 +123,7 @@ for mod in Left Right; do
 done
 test "$(grep -c 'checkpoint finalized' server.log)" -eq 1
 grep -q 'checkpoint hit' server.log
+grep -q 'sinter-zygote: prefix hit' server.log
 # Options outside the ordinary Lake command take the direct path.
 test "$(compile Right -t0)" = 10
 test "$(grep -c 'checkpoint hit' server.log)" -eq 1
@@ -143,6 +147,19 @@ grep -q 'α' opts.log
 setup Right '' '"Base":[["absent.olean"],[]]'
 if compile Right > missing.log 2>&1; then exit 1; fi
 grep -q 'absent.olean' missing.log
+
+# A prefix must yield to a changed package root or explicit import artifact.
+# Leave the toolchain intact while shadowing one of its dependencies.
+setup Override '' '"Init.Prelude":[["replaced.olean"],[]]'
+echo 'def overrideCheck := 1' > Override.lean
+if compile Override > replaced.log 2>&1; then exit 1; fi
+grep -q 'replaced.olean' replaced.log
+mkdir shadow/Init
+setup Override
+if compile Override -t0 > shadowed.log 2>&1; then exit 1; fi
+grep -q 'Init.olean' shadowed.log
+rmdir shadow/Init
+compile Override -t0
 
 # Split modules include server, private and IR dependencies.
 printf 'module\npublic def part := 7\n' > Split.lean
