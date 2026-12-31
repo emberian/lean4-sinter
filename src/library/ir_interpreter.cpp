@@ -27,6 +27,7 @@ functions, which have a (relatively) homogeneous ABI that we can use without run
 `call/lookup_symbol` below.
 
 */
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cstring>
@@ -497,13 +498,13 @@ extern "C" LEAN_EXPORT void lean_register_sinter_meta_v2(sinter_meta_api_v2 cons
 
 // A missing provider is an ordinary interpreter-only installation. Never
 // search the working directory. Keep successful loads pinned like Lean plugins.
+static thread_local bool g_loading_sinter = false;
+
 static void load_sinter_meta() {
 #if defined(__linux__) && defined(__x86_64__)
     if (g_sinter_meta.load(std::memory_order_acquire) ||
         g_sinter_meta_v1.load(std::memory_order_acquire)) return;
-    static thread_local bool initializing = false;
-    if (initializing) return; // Initialization may itself need the interpreter.
-    flet<bool> guard(initializing, true);
+    flet<bool> guard(g_loading_sinter, true);
     static std::once_flag once;
     std::call_once(once, [] {
         std::string path;
@@ -544,93 +545,145 @@ static uint64 sinter_call(void * target, value const * args) {
     return call_sinter_raw(target, args, std::make_index_sequence<N>{});
 }
 
+// The provider's import table holds Lean objects, while its arena owns only
+// executable pages. Retire the former before unmapping a region. An interpreter
+// in another environment can still be executing code from the same arena.
+struct sinter_meta_api_v3 {
+    sinter_meta_api_v2 pair;
+    obj_res (*pin)(void *);
+};
+static std::atomic<sinter_meta_api_v3 const *> g_sinter_shared{nullptr};
+
+extern "C" LEAN_EXPORT void lean_register_sinter_meta_v3(sinter_meta_api_v3 const * api) {
+    if (api && api->pin && api->pair.boxed.create && api->pair.compile_pair && api->pair.boxed.destroy) {
+        g_sinter_shared.store(api, std::memory_order_release);
+        lean_register_sinter_meta_v2(&api->pair);
+    }
+}
+
 struct sinter_meta_cache {
-    static constexpr unsigned threshold = 4;
+    static constexpr unsigned direct = 4, transitive = 24;
+    enum : unsigned { compiling = transitive + 1, declined, retry, ready, legacy };
     struct entry {
-        decl m_decl; // pin the exact IR, including boxed closure bodies
-        unsigned m_calls = 0;
+        object * m_key;
+        bool m_shared;
+        std::atomic<unsigned> m_state{0};
         void * m_addr = nullptr;
         void * m_raw = nullptr;
-        size_t m_hits = 0;
-        bool m_retry = false;
 
-        bool pending() const { return m_calls < threshold || m_retry; }
+        entry(decl const & d, bool shared) : m_key(d.raw()), m_shared(shared) {
+            if (!shared) inc(m_key);
+        }
+        ~entry() { if (!m_shared) dec(m_key); }
+        decl const & ir() const { return TO_REF(decl, m_key); }
+        bool pending() const { return m_state.load(std::memory_order_relaxed) != declined; }
     };
+
+    std::unordered_map<object *, entry> m_entries;
+    std::mutex m_mutex;
+    std::atomic<bool> m_retired{false};
+    std::atomic<unsigned> m_work{0};
     sinter_meta_api_v1 const * m_api = nullptr;
     sinter_meta_api_v2 const * m_v2 = nullptr;
     void * m_context = nullptr;
+    object * m_pin = nullptr;
     bool m_attempted = false;
-    bool m_trace;
-    bool m_trace_abi;
-    std::unordered_map<object *, entry> m_entries;
 
-    sinter_meta_cache() {
-        auto trace = std::getenv("SINTER_META_TRACE");
-        m_trace = trace != nullptr;
-        m_trace_abi = trace && std::strcmp(trace, "abi") == 0;
-    }
     ~sinter_meta_cache() {
-        if (m_trace) {
-            for (auto const & kv : m_entries) {
-                auto const & e = kv.second;
-                if (e.m_calls >= threshold) {
-                    sstream msg;
-                    msg << "[sinter-meta] " << decl_fun_id(e.m_decl)
-                        << (e.m_addr ? " native" : " fallback") << " hits=" << e.m_hits;
-                    if (e.m_raw && m_trace_abi)
-                        msg << " raw arity=" << decl_params(e.m_decl).size();
-                    fprintf(stderr, "%s\n", msg.str().c_str());
-                }
-            }
-        }
         if (m_context) m_api->destroy(m_context);
+        if (m_pin) dec(m_pin);
     }
 
-    entry * lookup(decl const & d) {
-        if (m_attempted && !m_context) return nullptr;
-        if (decl_params(d).size() == 0 || decl_params(d).size() > 16) return nullptr;
+    void retire() {
+        std::lock_guard<std::mutex> guard(m_mutex);
+        m_retired.store(true, std::memory_order_release);
+        if (m_context) {
+            m_api->destroy(m_context);
+            m_context = nullptr;
+        }
+    }
+
+    entry * lookup(decl const & d, bool shared) {
         auto it = m_entries.find(d.raw());
         if (it != m_entries.end()) return &it->second;
         if (m_entries.size() >= 8192) return nullptr;
-        return &m_entries.emplace(d.raw(), entry{d}).first->second;
+        return &m_entries.try_emplace(d.raw(), d, shared).first->second;
     }
 
-    // Both a mid-loop transfer and a new call arrive here with live parameter slots.
-    void * tick(entry & e, entry * caller) {
-        if (e.m_retry || (e.m_calls < threshold && ++e.m_calls == threshold)) {
-            e.m_retry = false;
-            // Initializers can reenter the interpreter. Also remember a missing
-            // provider or failed allocation for the rest of this interpreter.
-            if (!m_attempted) {
-                m_attempted = true;
-                load_sinter_meta();
-                m_v2 = g_sinter_meta.load(std::memory_order_acquire);
-                m_api = m_v2 ? &m_v2->boxed : g_sinter_meta_v1.load(std::memory_order_acquire);
-                if (m_api) m_context = m_api->create();
-            }
-            if (!m_context) return nullptr;
-            e.m_addr = m_v2 ? m_v2->compile_pair(m_context, e.m_decl.raw(), &e.m_raw)
-                            : m_api->compile(m_context, e.m_decl.raw());
-            // A previously rejected caller may now link this callee. Only a
-            // successful publication can invalidate its negative cache entry.
-            if (e.m_addr && caller && !caller->m_addr && caller->m_calls == threshold)
-                caller->m_retry = true;
+    unsigned compile(entry & e) {
+        // An initializer can reenter through the current interpreter too.
+        if (g_loading_sinter) return retry;
+        load_sinter_meta();
+        std::unique_lock<std::mutex> guard(m_mutex, std::defer_lock);
+        if (e.m_shared) {
+            guard.lock();
+            if (m_retired.load(std::memory_order_relaxed)) return declined;
         }
-        if (e.m_addr && m_trace) ++e.m_hits;
-        return e.m_addr;
+        if (!m_attempted) {
+            auto shared = g_sinter_shared.load(std::memory_order_acquire);
+            m_v2 = g_sinter_meta.load(std::memory_order_acquire);
+            m_api = m_v2 ? &m_v2->boxed : g_sinter_meta_v1.load(std::memory_order_acquire);
+            // Older providers cannot pin pages independently of their IR.
+            if (e.m_shared && m_api && (!shared || m_v2 != &shared->pair)) return legacy;
+            m_attempted = true;
+            if (m_api) m_context = m_api->create();
+            if (m_context && e.m_shared) m_pin = shared->pin(m_context);
+        }
+        if (!m_context) return declined;
+        e.m_addr = m_v2 ? m_v2->compile_pair(m_context, e.m_key, &e.m_raw)
+                        : m_api->compile(m_context, e.m_key);
+        return e.m_addr ? ready : declined;
     }
 };
+
+static std::mutex g_sinter_mutex;
+static std::shared_ptr<sinter_meta_cache> g_sinter_cache;
+
+void reset_sinter_meta() {
+    std::lock_guard<std::mutex> guard(g_sinter_mutex);
+    if (g_sinter_cache) {
+        g_sinter_cache->retire();
+        g_sinter_cache.reset();
+    }
+}
+
+// Threads keep only weak references between interpreters. An expired or
+// retired generation invalidates all pointer keys, even after address reuse.
+struct sinter_thread_cache {
+    using entry = sinter_meta_cache::entry;
+    std::weak_ptr<sinter_meta_cache> m_generation;
+    static constexpr size_t capacity = 2048;
+    entry * m_slots[capacity]{};
+
+    std::shared_ptr<sinter_meta_cache> acquire() {
+        auto cache = m_generation.lock();
+        if (!cache || cache->m_retired.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> guard(g_sinter_mutex);
+            if (!g_sinter_cache) g_sinter_cache = std::make_shared<sinter_meta_cache>();
+            cache = g_sinter_cache;
+            m_generation = cache;
+            std::fill_n(m_slots, capacity, nullptr);
+        }
+        return cache;
+    }
+
+    entry * lookup(sinter_meta_cache & cache, decl const & d) {
+        // A nested interpreter can already have switched generations.
+        if (cache.m_retired.load(std::memory_order_acquire)) return nullptr;
+        auto & slot = m_slots[(reinterpret_cast<size_t>(d.raw()) >> 3) & (capacity - 1)];
+        if (slot && slot->m_key == d.raw()) return slot;
+        std::lock_guard<std::mutex> guard(cache.m_mutex);
+        return slot = cache.lookup(d, true);
+    }
+};
+
+static thread_local sinter_thread_cache g_sinter_thread;
 
 // Lean.Environment.imports returns the direct imports of this elaboration.
 extern "C" obj_res l_Lean_Environment_imports___boxed(obj_arg env);
 
-// Do not start a JIT for a callback from a transitive import. Initializers
-// and linters often cross the call threshold in many short-lived interpreters.
-// A local or directly imported entry can still JIT any of its callees.
-// A registered or explicitly requested provider covers all entry points.
 static bool sinter_entry(elab_environment const & env, name const & fn) {
-    if (std::getenv("LEAN_SINTER_META_LIB") || g_sinter_meta.load(std::memory_order_acquire) ||
-        g_sinter_meta_v1.load(std::memory_order_acquire)) return true;
+    if (std::getenv("LEAN_SINTER_META_LIB")) return true;
     name mod(lean_get_imported_decl_module(env.to_obj_arg(), fn.to_obj_arg()));
     if (mod.is_anonymous()) return true;
     array_ref<object_ref> imports(l_Lean_Environment_imports___boxed(env.to_obj_arg()));
@@ -639,8 +692,120 @@ static bool sinter_entry(elab_environment const & env, name const & fn) {
     return false;
 }
 
+extern "C" uint8_t l_Lean_initializing();
+
+// Import extensions and command linters run on every file. Their traversal
+// counts describe the size of dependencies and syntax, not metaprogram use.
+static bool sinter_background(name const & fn) {
+    if (l_Lean_initializing()) return true;
+    for (auto * n = &fn; !n->is_anonymous(); n = &n->get_prefix()) {
+        if (!n->is_string()) continue;
+        auto part = n->get_string().data();
+        if (!std::strcmp(part, "initFn") || !std::strcmp(part, "Linter") ||
+            !std::strcmp(part, "TacticAnalysis")) return true;
+    }
+    return false;
+}
+
+struct sinter_dispatch {
+    using cache = sinter_meta_cache;
+    using entry = cache::entry;
+    unsigned m_threshold;
+    static constexpr unsigned sustained = 1024;
+    unsigned m_work = 0;
+    bool m_automatic = !std::getenv("LEAN_SINTER_META_LIB") &&
+        !g_sinter_meta.load(std::memory_order_acquire) && !g_sinter_meta_v1.load(std::memory_order_acquire);
+    std::unordered_map<entry *, unsigned> m_warmup;
+
+    // Short callbacks can make helper functions hot across many unrelated
+    // commands. Launch for tight scalar workers, a hot direct call within
+    // one interpreter, or sustained work. After launch only heat matters.
+    bool can_start(entry & e) {
+        if (!m_automatic || !e.m_shared) return true;
+        if (m_work >= sustained || m_shared->m_work.load(std::memory_order_relaxed) >= 4 * sustained ||
+            g_sinter_meta.load(std::memory_order_acquire) || g_sinter_meta_v1.load(std::memory_order_acquire)) {
+            m_automatic = false;
+            return true;
+        }
+        if (m_threshold == cache::direct && m_warmup[&e] >= cache::direct) return true;
+        for (auto const & p : decl_params(e.ir()))
+            if (!type_is_scalar(param_type(p))) return false;
+        return true;
+    }
+    std::shared_ptr<cache> m_shared;
+    std::unique_ptr<cache> m_local;
+    char const * m_trace = std::getenv("SINTER_META_TRACE");
+    std::unordered_map<entry *, size_t> m_hits;
+
+    explicit sinter_dispatch(bool direct) : m_threshold(direct ? cache::direct : cache::transitive) {}
+
+    ~sinter_dispatch() {
+        // Amortize the shared work counter across short-lived interpreters.
+        if (m_automatic && m_work) m_shared->m_work.fetch_add(m_work, std::memory_order_relaxed);
+        for (auto const & [e, hits] : m_hits) {
+            sstream msg;
+            msg << "[sinter-meta] " << decl_fun_id(e->ir())
+                << (hits ? " native" : " fallback") << " hits=" << hits;
+            if (hits && e->m_raw && std::strcmp(m_trace, "abi") == 0)
+                msg << " raw arity=" << decl_params(e->ir()).size();
+            fprintf(stderr, "%s\n", msg.str().c_str());
+        }
+    }
+
+    entry * local(decl const & d) {
+        if (!m_local) m_local = std::make_unique<cache>();
+        return m_local->lookup(d, false);
+    }
+
+    entry * lookup(decl const & d) {
+        if (decl_params(d).size() == 0 || decl_params(d).size() > 16) return nullptr;
+        if (!lean_is_persistent(d.raw())) return local(d);
+        if (!m_shared) m_shared = g_sinter_thread.acquire();
+        return g_sinter_thread.lookup(*m_shared, d);
+    }
+
+    // One claimant per compilation. Contending threads keep interpreting.
+    // Publishing ready releases both immutable addresses to hot callers.
+    void * tick(entry * & jit, entry * caller, unsigned threshold) {
+        auto & e = *jit;
+        if (m_automatic && e.m_shared) {
+            ++m_work;
+            if (m_threshold == cache::direct) ++m_warmup[&e];
+        }
+        auto state = e.m_state.load(std::memory_order_acquire);
+        while (state <= cache::transitive || state == cache::retry) {
+            auto next = state + 1 >= threshold ? cache::compiling : state + 1;
+            if (next == cache::compiling && !can_start(e)) return nullptr;
+            if (!e.m_state.compare_exchange_weak(state, next, std::memory_order_acq_rel)) continue;
+            if (next != cache::compiling) return nullptr;
+            m_automatic = false;
+            state = (e.m_shared ? m_shared.get() : m_local.get())->compile(e);
+            e.m_state.store(state, std::memory_order_release);
+            if (state == cache::ready) {
+                if (m_trace) {
+                    sstream msg;
+                    msg << "[sinter-meta] " << decl_fun_id(e.ir()) << " published";
+                    fprintf(stderr, "%s\n", msg.str().c_str());
+                }
+                if (caller && caller->m_shared == e.m_shared) {
+                    unsigned expected = cache::declined;
+                    caller->m_state.compare_exchange_strong(expected, cache::retry);
+                }
+            }
+            break;
+        }
+        if (state == cache::legacy) {
+            jit = local(e.ir());
+            return jit ? tick(jit, caller, 1) : nullptr;
+        }
+        if (m_trace && (state == cache::ready || state == cache::declined))
+            m_hits[&e] += state == cache::ready;
+        return state == cache::ready ? e.m_addr : nullptr;
+    }
+};
+
 class interpreter {
-    std::unique_ptr<sinter_meta_cache> m_sinter;
+    std::unique_ptr<sinter_dispatch> m_sinter;
     // stack of IR variable slots
     std::vector<value> m_arg_stack;
     // stack of join points
@@ -918,14 +1083,17 @@ private:
         }
     }
 
-    void * tick_sinter(sinter_meta_cache::entry & e) {
+    void * tick_sinter(sinter_meta_cache::entry * & e) {
         size_t n = m_call_stack.size();
-        return m_sinter->tick(e, n > 1 ? m_call_stack[n-2].m_jit : nullptr);
+        auto * target = m_sinter->tick(e, n > 1 ? m_call_stack[n-2].m_jit : nullptr,
+                                       e->m_shared ? m_sinter->m_threshold : sinter_meta_cache::direct);
+        get_frame().m_jit = e;
+        return target;
     }
 
     // Keep both entries out of m_native. Escaping closures need a code pin.
     value invoke_sinter(sinter_meta_cache::entry const & e, void * target) {
-        auto const & d = e.m_decl;
+        auto const & d = e.ir();
         auto const & ps = decl_params(d);
         if (e.m_raw) {
             static constexpr uint64 (*calls[])(void *, value const *) = {
@@ -982,7 +1150,7 @@ private:
                         b = b0;
                         check_system();
                         if (jit && jit->pending()) {
-                            if (void * target = tick_sinter(*jit))
+                            if (void * target = tick_sinter(jit))
                                 return invoke_sinter(*jit, target);
                         }
                         break;
@@ -1115,7 +1283,7 @@ private:
         auto * jit = m_sinter ? m_sinter->lookup(d) : nullptr;
         if (jit) {
             get_frame().m_jit = jit;
-            if (void * target = tick_sinter(*jit)) {
+            if (void * target = tick_sinter(jit)) {
                 check_system();
                 return invoke_sinter(*jit, target);
             }
@@ -1451,8 +1619,14 @@ public:
     explicit interpreter(elab_environment const & env, options const & opts, name const & fn) : m_env(env), m_opts(opts) {
         m_prefer_native = opts.get_bool(*g_interpreter_prefer_native, LEAN_DEFAULT_INTERPRETER_PREFER_NATIVE);
         auto disabled = std::getenv("LEAN_SINTER_DISABLE");
-        if (m_prefer_native && !(disabled && std::strcmp(disabled, "1") == 0) && sinter_entry(env, fn))
-            m_sinter = std::make_unique<sinter_meta_cache>();
+        if (m_prefer_native && !(disabled && std::strcmp(disabled, "1") == 0) &&
+            (std::getenv("LEAN_SINTER_META_LIB") || !sinter_background(fn)))
+            m_sinter = std::make_unique<sinter_dispatch>(sinter_entry(env, fn));
+    }
+
+    static object * sinter_signature(obj_arg fn) {
+        if (!g_interpreter) { dec(fn); return box(0); }
+        return lean_ir_find_env_decl(g_interpreter->m_env.to_obj_arg(), fn);
     }
 
     interpreter(interpreter const &) = delete;
@@ -1562,6 +1736,10 @@ optional<name> get_sorry_dep(elab_environment const & env, name const & n) {
     return option_ref<name>(lean_decl_get_sorry_dep(env.to_obj_arg(), n.to_obj_arg())).get();
 }
 
+extern "C" LEAN_EXPORT obj_res lean_sinter_meta_signature(obj_arg fn) {
+    return interpreter::sinter_signature(fn);
+}
+
 object * run_boxed(elab_environment const & env, options const & opts, name const & fn, unsigned n, object **args) {
     if (optional<name> decl_with_sorry = get_sorry_dep(env, fn)) {
         throw exception(sstream() << "cannot evaluate code because '" << *decl_with_sorry
@@ -1631,6 +1809,7 @@ void initialize_ir_interpreter() {
 }
 
 void finalize_ir_interpreter() {
+    ir::reset_sinter_meta();
     delete ir::g_native_symbol_cache_mutex;
     delete ir::g_native_symbol_cache;
     delete ir::g_non_native_modules;

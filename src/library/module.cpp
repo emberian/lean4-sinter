@@ -613,9 +613,11 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
 }
 
 namespace sinter { void before_region_free(); }
+namespace ir { void reset_sinter_meta(); }
 
 extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region) {
     sinter::before_region_free();
+    ir::reset_sinter_meta();
     char * buffer = region_buffer(region);
     size_t full_sz = region_size(region);
     bool is_mmap = lean_ctor_get_uint8(region, sizeof(void*) * 5) != 0;
