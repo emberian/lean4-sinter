@@ -106,7 +106,7 @@ extern "C" LEAN_EXPORT uint8_t lean_sinter_reduce_bool_expr(b_obj_arg env, b_obj
 }
 
 extern "C" LEAN_EXPORT uint8_t lean_sinter_def_eq_expr(b_obj_arg env, b_obj_arg lctx,
-                                                        b_obj_arg lhs, b_obj_arg rhs) {
+                                                        b_obj_arg lhs, b_obj_arg rhs, b_obj_arg spines) {
     if (!g_sinter_meta || sinter::in_stock || sinter::fuel) return false;
     try {
         environment kenv(env, true);
@@ -114,7 +114,9 @@ extern "C" LEAN_EXPORT uint8_t lean_sinter_def_eq_expr(b_obj_arg env, b_obj_arg 
         expr t(lhs, true), s(rhs, true);
         if (has_mvar(t) || has_mvar(s) || has_loose_bvars(t) || has_loose_bvars(s)) return false;
         flet<bool> disable(sinter::in_stock, true);
-        int r = sinter::reduce(kenv, t, g_sinter_path.c_str(), g_sinter_trace, &s, &ctx);
+        int r = sinter::reduce(kenv, t, g_sinter_path.c_str(), g_sinter_trace, &s, &ctx, spines);
+        if (g_sinter_trace && lean_array_size(spines))
+            std::fprintf(stderr, "sinter: meta neutrals=%zu result=%d\n", lean_array_size(spines), r);
         if (g_sinter_trace) std::fprintf(stderr, "sinter: meta pair=%d\n", r);
         // A negative reply says nothing about Meta's additional heuristics.
         return r == 1;

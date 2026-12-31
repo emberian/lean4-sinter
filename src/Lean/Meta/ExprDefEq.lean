@@ -1561,15 +1561,18 @@ private partial def processAssignment (mvarApp : Expr) (v : Expr) : MetaM Bool :
 private def processAssignment' (mvarApp : Expr) (v : Expr) : MetaM Bool := do
   if (← processAssignment mvarApp v) then
     return true
+  -- An occurs check can fail on `?m =?= f ?m` even though reduction
+  -- eliminates f. Only budget the retry, after ordinary assignment failed.
+  if v.hasExprMVar then
+    Sinter.withDefEq (← instantiateMVars mvarApp) (← instantiateMVars v) retry
   else
+    retry
+where
+  retry : MetaM Bool := do
     let vNew ← whnf v
-    if vNew != v then
-      if mvarApp == vNew then
-        return true
-      else
-        processAssignment mvarApp vNew
-    else
-      return false
+    if vNew == v then return false
+    if mvarApp == vNew then return true
+    processAssignment mvarApp vNew
 
 private def isDeltaCandidate? (t : Expr) : MetaM (Option ConstantInfo) := do
   match t.getAppFn with

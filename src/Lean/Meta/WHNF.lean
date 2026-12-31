@@ -733,25 +733,70 @@ private def environment? (roots : Array Name) : MetaM (Option Kernel.Environment
 private opaque reduceBool (env : @& Kernel.Environment) (e : @& Expr) : BaseIO UInt8
 @[extern "lean_sinter_def_eq_expr"]
 private opaque defEq (env : @& Kernel.Environment) (lctx : @& LocalContext)
-    (t s : @& Expr) : BaseIO Bool
+    (t s : @& Expr) (spines : @& Array Expr) : BaseIO Bool
+
+private structure Atoms where
+  -- Probe-local identifiers must not advance the elaborator's generator.
+  ngen : NameGenerator
+  lctx : LocalContext
+  ids : ExprStructMap FVarId := {}
+  spines : Array Expr := #[]
+
+-- Only abstract a spine that can be substituted back without capture. Under
+-- a binder keep applications to loose variables and visit the head instead.
+private partial def abstractSpines (e : Expr) : StateRefT Atoms MetaM Expr :=
+  Core.transform e (pre := fun a => do
+    unless a.hasExprMVar do return .done a
+    if a.hasLooseBVars then return .continue
+    let .mvar m := a.getAppFn' | return .continue
+    if let some id := (← getThe Atoms).ids[ExprStructEq.mk a]? then return .done (mkFVar id)
+    if ← m.isAssignedOrDelayedAssigned then return .done a
+    let type ← instantiateMVars (← inferType a)
+    let type ← if type.hasExprMVar then abstractSpines type else pure type
+    if type.hasMVar || type.hasLooseBVars then return .done a
+    let st ← get
+    let id : FVarId := ⟨st.ngen.curr⟩
+    if st.lctx.contains id then return .done a
+    let name := Name.mkSimple s!"_sinter_mv_{st.spines.size}"
+    set { ngen := st.ngen.next, lctx := st.lctx.mkLocalDecl id name type,
+          ids := st.ids.insert ⟨a⟩ id, spines := st.spines.push a : Atoms }
+    return .done (mkFVar id))
+
+-- The two terms share one substitution. Never publish the temporary locals
+-- or cache readbacks in the original context. Only equality survives undoing
+-- the substitution. In particular a mismatch cannot refute unifiability.
+private def defEq? (t s : Expr) : MetaM (Option Bool) := do
+  if t.hasLevelMVar || s.hasLevelMVar then return none
+  let some env ← environment? (t.getUsedConstants ++ s.getUsedConstants) | return none
+  let lctx ← getLCtx
+  if !t.hasExprMVar && !s.hasExprMVar then
+    return if ← defEq env lctx t s #[] then some true else none
+  withNewMCtxDepth do
+    try
+      let ((lhs, rhs), atoms) ← (do
+        let lhs ← abstractSpines t
+        let rhs ← abstractSpines s
+        pure (lhs, rhs) : StateRefT Atoms MetaM _).run { lctx, ngen := (← getNGen).mkChild.1 }
+      if lhs.hasMVar || rhs.hasMVar then return none
+      return if ← defEq env atoms.lctx lhs rhs atoms.spines then some true else none
+    catch _ =>
+      return none
 
 private def reduceBool? (e : Expr) : MetaM (Option Expr) := do
+  let e ← instantiateMVars e
+  if e.hasMVar || e.hasFVar || e.hasLevelParam then
+    for b in [mkConst ``Bool.true, mkConst ``Bool.false] do
+      if (← defEq? e b).isSome then return some b
+    return none
   let some env ← environment? e.getUsedConstants | return none
   match ← reduceBool env e with
   | 0 => return some (mkConst ``Bool.false)
   | 1 => return some (mkConst ``Bool.true)
   | _ => return none
 
-private def defEq? (t s : Expr) : MetaM (Option Bool) := do
-  let lctx ← getLCtx
-  if t.hasFVar || s.hasFVar then
-    unless lctx.all fun d => !d.type.hasMVar && !(d.value? true).any (·.hasMVar) do return none
-  let some env ← environment? (t.getUsedConstants ++ s.getUsedConstants) | return none
-  return if ← defEq env lctx t s then some true else none
-
 /-- Give a cache miss in the unifier a shared budget for WHNF and conversion. -/
 def withDefEq (t s : Expr) (run : MetaM Bool) : MetaM Bool := do
-  if t.hasMVar || s.hasMVar || t.hasLooseBVars || s.hasLooseBVars then return ← run
+  if t.hasLevelMVar || s.hasLevelMVar || t.hasLooseBVars || s.hasLooseBVars then return ← run
   unless ← enabled do return ← run
   -- Leave congruence at rigid heads to Meta. In particular, the useful
   -- conversion in an indexed family is between the indices.
@@ -763,7 +808,7 @@ def withDefEq (t s : Expr) (run : MetaM Bool) : MetaM Bool := do
   unless reducibleHead t || reducibleHead s do return ← run
   let literal (e : Expr) := e.isConstOf ``Bool.true || e.isConstOf ``Bool.false
   let (e, target) := if literal t then (s, t) else (t, s)
-  if literal target && !e.hasFVar && !e.hasLevelParam then
+  if literal target && !e.hasExprMVar && !e.hasFVar && !e.hasLevelParam then
     let key ← mkExprConfigCacheKey e
     if let some bit := (← get).cache.whnf.find? key then
       if bit == target then return true
@@ -776,7 +821,7 @@ def withDefEq (t s : Expr) (run : MetaM Bool) : MetaM Bool := do
     withBudget true run (defEq? t s)
 
 private def boolCandidate (e : Expr) : MetaM Bool := do
-  if e.hasMVar || e.hasLooseBVars || e.hasFVar || e.hasLevelParam then return false
+  if e.hasLooseBVars || (!e.hasExprMVar && (e.hasLevelMVar || e.hasFVar || e.hasLevelParam)) then return false
   unless ← enabled do return false
   let .const n _ := e.getAppFn | return false
   let some d := (← getEnv).findAsync? n | return false
@@ -1287,6 +1332,8 @@ partial def whnfImp (e : Expr) : MetaM Expr :=
         else whnfUncached e
         modify fun s => { s with cache.whnf := s.cache.whnf.insert key r }
         return r
+    else if e.hasExprMVar && (← Sinter.boolCandidate e) then
+      Sinter.withBudget false (whnfUncached e) (Sinter.reduceBool? e)
     else
       whnfUncached e
 where
