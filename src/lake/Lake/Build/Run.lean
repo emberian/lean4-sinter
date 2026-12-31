@@ -170,14 +170,22 @@ def scanJobs (new unfinished : Array OpaqueJob) : MonitorM (Array OpaqueJob × A
   let r ← unfinished.foldlM pollJobs (#[], #[])
   new.foldlM pollJobs r
 
-def sleep : MonitorM PUnit := do
-  let now ← IO.monoMsNow
-  let lastUpdate := (← get).lastUpdate
-  let sleepTime : Nat := (← read).updateFrequency - (now - lastUpdate)
-  if sleepTime > 0 then
-    IO.sleep sleepTime.toUInt32
-  let now ← IO.monoMsNow
-  modify fun s => {s with lastUpdate := now}
+/-- Stop waiting for the next progress refresh when the current batch
+finishes. Only probe one pending task at a time. Finished tasks stay
+finished, so each is skipped at most once between full scans. -/
+def sleep (unfinished : Array OpaqueJob) : MonitorM PUnit := do
+  let deadline := (← get).lastUpdate + (← read).updateFrequency
+  let mut delay := 1
+  let mut now ← IO.monoMsNow
+  for job in unfinished do
+    if now ≥ deadline then break
+    while now < deadline do
+      if (← IO.getTaskState job.task) matches .finished then break
+      IO.sleep (min delay (deadline - now)).toUInt32
+      now ← IO.monoMsNow
+      delay := min 16 (delay * 2)
+  let finish ← IO.monoMsNow
+  modify fun s => {s with lastUpdate := finish}
 
 partial def loop
   (new unfinished : Array OpaqueJob)
@@ -190,7 +198,7 @@ partial def loop
         tk.set
   if h : 0 < unfinished.size then
     renderProgress running unfinished h
-    sleep
+    sleep unfinished
     let new ← drainQueue
     loop new unfinished
   else

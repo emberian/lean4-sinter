@@ -39,6 +39,17 @@ grep -q '42' first.log
 test -s .lake/build/lib/lean/C.ir
 test -s .lake/build/lib/lean/C.ir.sig
 test -z "$(find .lake/build -name '*.c')"
+# An ordinary up-to-date build should never initialize the compiler.
+grep -q 'sinter-zygote: mapped ' first.log
+"$lake" build -v > current.log 2>&1
+if grep -qE 'sinter-zygote: (mapped|fork) ' current.log; then
+    cat current.log
+    exit 1
+fi
+echo 'def a := 43' > A.lean
+"$lake" build -v > changed.log 2>&1
+grep -q 'sinter-zygote: fork' changed.log
+grep -q '45' changed.log
 "$lake" build --no-build
 "$lake" build +C:ltar
 test ! -e .lake/build/ir/C.c
@@ -72,6 +83,18 @@ unset LAKE_SINTER_SHARED_INIT_PATH
 export LAKE_SINTER_CHECKPOINTS=on
 lean="$root/bin/lean"
 client="$root/bin/lean-sinter-client"
+# Closing Lake's control pipe while idle must release the listener.
+coproc idle { LEAN_SINTER_LAKE=1 exec "$lean" --sinter-zygote "$dir/idle" --preload-imports Init 2>idle.log; }
+idle_pid=$idle_PID
+read -r ready <&"${idle[0]}"
+test "$ready" = READY
+test -S "$dir/idle"
+input=${idle[1]}
+exec {input}>&-
+wait "$idle_pid"
+test ! -e "$dir/idle"
+test ! -s idle.log
+
 coproc server { exec "$lean" --sinter-zygote "$dir/socket" --preload-imports Init 2>server.log; }
 pid=$server_PID
 trap 'kill "$pid" 2>/dev/null || true; rm -rf "$dir"' EXIT

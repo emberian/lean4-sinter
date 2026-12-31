@@ -888,7 +888,41 @@ struct compiler_server {
     }
 };
 
-void serve_zygote(char const * path, char const * imports, job_request & job) {
+struct zygote_endpoint {
+    sigset_t mask, original;
+    int events, listener;
+    int control = -1;
+
+    void open(char const * path) {
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGCHLD);
+        sigaddset(&mask, SIGTERM);
+        if (sigprocmask(SIG_BLOCK, &mask, &original) < 0) _exit(1);
+        events = signalfd(-1, &mask, SFD_CLOEXEC);
+        if (events < 0) _exit(1);
+        mode_t old = umask(0077);
+        listener = local_socket(path, true);
+        umask(old);
+        if (listener < 0 || listen(listener, 128) != 0) _exit(1);
+        std::cout << "READY" << std::endl;
+    }
+
+    // Lake can finish an up-to-date build without ever invoking Lean. Keep
+    // the first request queued with its descriptors until the server takes it.
+    void await_demand(char const * path) {
+        control = STDIN_FILENO;
+        open(path);
+        pollfd fds[] = {{control, POLLIN, 0}, {events, POLLIN, 0}, {listener, POLLIN, 0}};
+        int n;
+        do { n = poll(fds, 3, -1); } while (n < 0 && errno == EINTR);
+        if (n < 0 || fds[0].revents || fds[1].revents || !(fds[2].revents & POLLIN)) {
+            unlink(path);
+            _exit(n < 0 ? 1 : 0);
+        }
+    }
+};
+
+void serve_zygote(zygote_endpoint & ep, char const * path, char const * imports, job_request & job) {
     bool trace = getenv("LEAN_SINTER_ZYGOTE_TRACE");
     preload_provider();
     if (imports && *imports) {
@@ -904,19 +938,8 @@ void serve_zygote(char const * path, char const * imports, job_request & job) {
         std::cerr << "sinter-zygote: refusing to fork a multithreaded process\n";
         _exit(1);
     }
-    sigset_t mask, original;
-    sigemptyset(&mask);
-    sigaddset(&mask, SIGCHLD);
-    sigaddset(&mask, SIGTERM);
-    if (sigprocmask(SIG_BLOCK, &mask, &original) < 0) _exit(1);
-    int events = signalfd(-1, &mask, SFD_CLOEXEC);
-    mode_t old = umask(0077);
-    int listener = local_socket(path, true);
-    umask(old);
-    if (listener < 0 || events < 0 || listen(listener, 128) != 0) _exit(1);
-    int control = getenv("LEAN_SINTER_LAKE") ? STDIN_FILENO : -1;
-    compiler_server server{mask, original, events, listener, control, trace, path};
-    std::cout << "READY" << std::endl;
+    if (ep.control < 0) ep.open(path);
+    compiler_server server{ep.mask, ep.original, ep.events, ep.listener, ep.control, trace, path};
     server.serve(job);
 }
 }
@@ -950,7 +973,12 @@ extern "C" LEAN_EXPORT int lean_main(int argc, char ** argv) {
 #endif
     auto init_start = std::chrono::steady_clock::now();
 #ifdef LEAN_SINTER_ZYGOTE
+    zygote_endpoint endpoint;
     defer_uv = argc >= 2 && !strcmp(argv[1], "--sinter-zygote");
+    if (defer_uv) {
+        if (argc != 3 && !(argc == 5 && !strcmp(argv[3], "--preload-imports"))) return 2;
+        if (getenv("LEAN_SINTER_LAKE")) endpoint.await_demand(argv[2]);
+    }
 #endif
     lean::initializer init;
     second_duration init_time = std::chrono::steady_clock::now() - init_start;
@@ -966,8 +994,7 @@ extern "C" LEAN_EXPORT int lean_main(int argc, char ** argv) {
 #ifdef LEAN_SINTER_ZYGOTE
     job_request job;
     if (defer_uv) {
-        if (argc != 3 && !(argc == 5 && !strcmp(argv[3], "--preload-imports"))) return 2;
-        serve_zygote(argv[2], argc == 5 ? argv[4] : nullptr, job);
+        serve_zygote(endpoint, argv[2], argc == 5 ? argv[4] : nullptr, job);
         argc = static_cast<int>(job.args.size() - 1);
         argv = job.args.data();
         defer_uv = false;
