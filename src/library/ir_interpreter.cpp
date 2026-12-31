@@ -562,17 +562,25 @@ extern "C" LEAN_EXPORT void lean_register_sinter_meta_v3(sinter_meta_api_v3 cons
 }
 
 struct sinter_meta_cache {
-    static constexpr unsigned direct = 4, transitive = 24;
-    enum : unsigned { compiling = transitive + 1, declined, retry, ready, legacy };
+    static constexpr unsigned direct = 4, transitive = 24, sustained = 1024;
+    enum : unsigned { compiling = sustained + 1, declined, retry, ready, legacy };
     struct entry {
         object * m_key;
         bool m_shared;
+        bool m_scalar;
         std::atomic<unsigned> m_state{0};
         void * m_addr = nullptr;
         void * m_raw = nullptr;
 
-        entry(decl const & d, bool shared) : m_key(d.raw()), m_shared(shared) {
-            if (!shared) inc(m_key);
+        entry(decl const & d, bool shared) : m_key(d.raw()), m_shared(shared), m_scalar(false) {
+            if (!shared) {
+                inc(m_key);
+            } else {
+                auto const & ps = decl_params(d);
+                m_scalar = ps.size() && std::all_of(ps.begin(), ps.end(), [](auto const & p) {
+                    return type_is_scalar(param_type(p));
+                });
+            }
         }
         ~entry() { if (!m_shared) dec(m_key); }
         decl const & ir() const { return TO_REF(decl, m_key); }
@@ -581,6 +589,7 @@ struct sinter_meta_cache {
 
     std::unordered_map<object *, entry> m_entries;
     std::mutex m_mutex;
+    std::atomic<bool> m_broad{false};
     std::atomic<bool> m_retired{false};
     std::atomic<unsigned> m_work{0};
     sinter_meta_api_v1 const * m_api = nullptr;
@@ -607,6 +616,7 @@ struct sinter_meta_cache {
         auto it = m_entries.find(d.raw());
         if (it != m_entries.end()) return &it->second;
         if (m_entries.size() >= 8192) return nullptr;
+        if (shared && m_entries.size() == 64) m_broad.store(true, std::memory_order_relaxed);
         return &m_entries.try_emplace(d.raw(), d, shared).first->second;
     }
 
@@ -711,9 +721,9 @@ struct sinter_dispatch {
     using cache = sinter_meta_cache;
     using entry = cache::entry;
     unsigned m_threshold;
-    static constexpr unsigned sustained = 1024;
     unsigned m_work = 0;
-    bool m_automatic = !std::getenv("LEAN_SINTER_META_LIB") &&
+    bool m_override = std::getenv("LEAN_SINTER_META_LIB") != nullptr;
+    bool m_automatic = !m_override &&
         !g_sinter_meta.load(std::memory_order_acquire) && !g_sinter_meta_v1.load(std::memory_order_acquire);
     std::unordered_map<entry *, unsigned> m_warmup;
 
@@ -722,15 +732,13 @@ struct sinter_dispatch {
     // one interpreter, or sustained work. After launch only heat matters.
     bool can_start(entry & e) {
         if (!m_automatic || !e.m_shared) return true;
-        if (m_work >= sustained || m_shared->m_work.load(std::memory_order_relaxed) >= 4 * sustained ||
+        if (m_work >= cache::sustained || m_shared->m_work.load(std::memory_order_relaxed) >= 4 * cache::sustained ||
             g_sinter_meta.load(std::memory_order_acquire) || g_sinter_meta_v1.load(std::memory_order_acquire)) {
             m_automatic = false;
             return true;
         }
         if (m_threshold == cache::direct && m_warmup[&e] >= cache::direct) return true;
-        for (auto const & p : decl_params(e.ir()))
-            if (!type_is_scalar(param_type(p))) return false;
-        return true;
+        return e.m_scalar;
     }
     std::shared_ptr<cache> m_shared;
     std::unique_ptr<cache> m_local;
@@ -775,8 +783,13 @@ struct sinter_dispatch {
             ++m_work;
             if (m_threshold == cache::direct) ++m_warmup[&e];
         }
+        // Large tactic libraries can touch hundreds of helpers a few times
+        // each. Wait for sustained use before compiling their object code,
+        // even if another worker has already started the provider.
+        if (e.m_shared && !m_override && !e.m_scalar && m_shared->m_broad.load(std::memory_order_relaxed))
+            threshold = cache::sustained;
         auto state = e.m_state.load(std::memory_order_acquire);
-        while (state <= cache::transitive || state == cache::retry) {
+        while (state < cache::compiling || state == cache::retry) {
             auto next = state + 1 >= threshold ? cache::compiling : state + 1;
             if (next == cache::compiling && !can_start(e)) return nullptr;
             if (!e.m_state.compare_exchange_weak(state, next, std::memory_order_acq_rel)) continue;
