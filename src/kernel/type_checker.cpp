@@ -33,6 +33,7 @@ static std::string g_sinter_path;
 static bool g_sinter_trust_worker = false;
 static bool g_sinter_trace = false;
 static unsigned g_sinter_fuel = 512;
+static unsigned g_sinter_open_fuel = 16384;
 static name * g_eager_reduce = nullptr;
 /* Upper bound (in bytes) on the numerals the kernel computes while reducing `Nat`
    literals (see `reduce_nat`). Protects the kernel from spending unbounded memory
@@ -1149,8 +1150,43 @@ bool type_checker::is_def_eq_core(expr const & t, expr const & s) {
     lbool r = quick_is_def_eq(t, s);
     if (r != l_undef) return r == l_true;
 
-    // Keep the upstream path when disabled, under binders or inside
-    // another cheap probe. The budget spans nested whnf and delta steps.
+    // Avoid probing enclosing Eq types, constructors and rigid heads.
+    // Let ordinary congruence reach their potentially expensive arguments.
+    auto reducible = [&](expr const & e) {
+        auto const & h = get_app_fn(e);
+        if (!is_const(h)) return is_let(h) || is_proj(h) || is_lambda(h);
+        auto d = env().find(const_name(h));
+        return d && (d->is_definition() || d->is_recursor());
+    };
+    if (!g_sinter_path.empty() && !sinter::in_stock && !sinter::fuel &&
+        (has_fvar(t) || has_fvar(s) || has_univ_param(t) || has_univ_param(s)) &&
+        !has_mvar(t) && !has_mvar(s) && !has_loose_bvars(t) && !has_loose_bvars(s) &&
+        (reducible(t) || reducible(s))) {
+        try {
+            unsigned left = g_sinter_open_fuel;
+            flet<unsigned *> bounded(sinter::fuel,&left);
+            // Preserve lazy congruence. Forcing both heads here needlessly
+            // expands large definitions in otherwise cheap comparisons.
+            return is_def_eq_core(t, s);
+        } catch (sinter::exhausted const &) {
+            flet<bool> disable(sinter::in_stock,true);
+            int answer = -1;
+            try {
+                answer = sinter::reduce(env(),t,g_sinter_path.c_str(),g_sinter_trace,&s,&m_lctx);
+            } catch (kernel_exception const &) {
+                // A failed equation check cannot establish conversion.
+            }
+            // An open equality supplies no WHNF to cache.
+            if (answer == 1 && g_sinter_trust_worker) return true;
+            if (g_sinter_trace) std::fprintf(stderr,"sinter: open %s\n",answer == 1 ? "replay" : "fallback");
+            bool replay = is_def_eq_core(t,s);
+            if (g_sinter_trace && answer == 1 && !replay)
+                std::fprintf(stderr,"sinter: open worker disagrees with kernel\n");
+            return replay;
+        }
+    }
+
+    // The budget spans nested whnf and delta steps.
     auto literal = [](expr const & e) {
         return is_constant(e) && empty(const_levels(e)) &&
             (const_name(e) == *g_bool_true || const_name(e) == *g_bool_false);
@@ -1176,9 +1212,7 @@ bool type_checker::is_def_eq_core(expr const & t, expr const & s) {
             } catch (kernel_exception const &) {
                 // A failed type probe supplies no information about equality.
             }
-            // The worker returns a bit, not a proof. Only an explicit opt-in
-            // admits the worker and its code generator to the trusted base.
-            // Otherwise recompute with the original checker before caching.
+            // A worker bit is a prediction during independent kernel replay.
             if (bit >= 0 && g_sinter_trust_worker) {
                 expr value = mk_const(bit ? *g_bool_true : *g_bool_false);
                 m_st->m_whnf.insert(mk_pair(term, value));
@@ -1303,9 +1337,17 @@ void initialize_type_checker() {
     char const * path = getenv("LEAN_SINTER_WORKER");
     g_sinter_path = path && *path == '/' ? path : "";
     char const * trust = std::getenv("LEAN_SINTER_TRUST_WORKER");
-    g_sinter_trust_worker = trust && trust[0] == '1' && trust[1] == 0;
+    char const * recheck = std::getenv("LEAN_SINTER_RECHECK");
+    g_sinter_trust_worker = trust && trust[0] == '1' && trust[1] == 0 &&
+        !(recheck && recheck[0] == '1' && recheck[1] == 0);
     g_sinter_trace = getenv("LEAN_SINTER_TRACE") != nullptr;
-    g_sinter_fuel = static_cast<unsigned>(std::min<size_t>(65536, read_nat_size_env("LEAN_SINTER_FUEL", 512)));
+    auto budget = [](unsigned steps) {
+        return static_cast<unsigned>(std::min<size_t>(65536, read_nat_size_env("LEAN_SINTER_FUEL", steps)));
+    };
+    g_sinter_fuel = budget(512);
+    // Open comparisons include many ordinary congruence checks. Quoting
+    // them too early costs more than completing them locally.
+    g_sinter_open_fuel = budget(16384);
 #endif
     g_eager_reduce = new name{"eagerReduce"};
     g_dont_care    = new_persistent_expr_const("dontcare");

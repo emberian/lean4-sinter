@@ -1,70 +1,66 @@
-# `lean4-sinter` (`v4.37.1`)
+# Lean 4.37.1 with Sinter
 
-**`lean4-sinter`** is a drop-in Lean `v4.37.1` (`6be762c4573d467cf3159beda61a8e74cc269a36`) toolchain fork that wires [**Sinter**](https://github.com/emberian/sinter)—a zero-C, machine-checked native compiler written in Lean 4—into Lean's kernel conversion checker (`type_checker.cpp`), Lean's metaprogramming/tactic IR interpreter (`ir_interpreter.cpp`), and standalone `leanchecker --fresh`.
+Run `lake +sinter build` to compile supported Lean executables directly from their `.olean` files, accelerate large kernel conversions and compile hot metaprograms on demand. No project configuration or environment variables are required after installation.
 
-Unmodified Lean 4 projects build with **`0` source edits, `0` extra compiler flags, `0` `clang`/`ld` subprocesses, and `0` `_native.native_decide.ax` trust-escape axioms**, emitting standard `.olean` files accepted byte-for-byte by stock Lean `v4.37.1` and independent kernel checkers.
+## Install on Linux x86-64
 
----
-
-## Drop `lean4-sinter` Into `elan` (Used by Default on `lake build`)
-
-### 1. One-Command Linux x86-64 Toolchain Build & `elan` Registration
-
-From a [**Sinter**](https://github.com/emberian/sinter) checkout (with stock `leanprover/lean4:v4.37.1` installed via `elan`):
+Install `leanprover/lean4:v4.37.1` with elan. In a [Sinter checkout](https://github.com/emberian/sinter), set `LEAN_SRC` to this fork's source directory and adjust the libc++ headers path for your system. Use a new destination directory.
 
 ```sh
-# 1. Build Sinter's zero-C compiler/decision worker and in-process metaprogram JIT plugin:
 lake build sinterc libsinter_meta_jit
-
-# 2. Relink a complete v4.37.1 toolchain (lean, lake, leanchecker) against this repository's 4 changed C++ files:
 LEAN_SRC=/path/to/lean4-sinter \
 LIBCXX_HEADERS=/usr/lib/llvm-19/include/c++/v1 \
-  bash host/build-lean4-sinter.sh "$HOME/.toolchains/lean4-sinter"
-
-# 3. Link into elan:
-elan toolchain link lean4-sinter "$HOME/.toolchains/lean4-sinter"
+  bash host/build-lean4-sinter.sh "$HOME/.toolchains/sinter"
+elan toolchain link sinter "$HOME/.toolchains/sinter"
 ```
 
-### 2. Use by Default in Any Project (or Set as Your Global Default)
+From a Lean project compatible with v4.37.1, run
 
-- **Per-command (zero repo edits):**
-  ```sh
-  lake +lean4-sinter build
-  lean +lean4-sinter MyProof.lean
-  "$HOME/.toolchains/lean4-sinter/bin/leanchecker" --fresh MyProject.Root
-  ```
-- **Per-project (`lean-toolchain`):** write `lean4-sinter` into `lean-toolchain` so plain `lake build` and editor LSP sessions use `lean4-sinter` automatically.
-- **System-wide default:** `elan default lean4-sinter`.
+```sh
+lake +sinter build
+lean +sinter MyProof.lean
+```
 
----
+The alias overrides the toolchain for one command. Leave the project's `lean-toolchain`, Lake configuration and source files unchanged. Keep the stock release installed because the new toolchain shares its headers, libraries and standard library modules.
 
-## What `lean4-sinter` Changes Over Stock Lean `v4.37.1`
+## How Lake builds an executable
 
-The entire patch touches **four surgical C++ files** (`src/kernel/sinter_bool.h`, `src/kernel/type_checker.cpp`, `src/library/ir_interpreter.cpp`, and `src/library/module.cpp`) and fails closed to stock Lean `v4.37.1` on every unsupported construct:
+For an eligible `lean_exe`, [Lake](src/lake/Lake/Build/Executable.lean) collects the transitive workspace imports and the root `.olean` in entry-point order. It passes them to `sinterc compile-olean` with an index of the installed toolchain modules. A successful build places a static ELF in the package's binary directory, normally `.lake/build/bin`. No module object compilation or system link is scheduled for that executable.
 
-### 1. Kernel Closed-Boolean & Open-Term NbE Conversion (`src/kernel/type_checker.cpp`, `src/kernel/sinter_bool.h`)
-- **Closed Boolean `is_def_eq` (`by decide` / `decide +kernel`)**: When a ground Boolean comparison against `Bool.true` or `Bool.false` exceeds the fast local `whnf_core` probe (`LEAN_SINTER_FUEL`, default `512` in `lean` and `65536` in `leanchecker --fresh`), the kernel audits the transitive dependency cone (rejecting custom axioms and unsafe/opaque escapes), streams a compact `MACHKENV` delta frame to a resident `sinterc decide-worker`, prunes proof-irrelevant `Sort 0` subterms (`ConePrune`), and executes demand-compiled x86-64 lazy SSA stencils (`Sinter/Jit/Decision.lean` + `LazyStubJit.lean`).
-- **Open-Term Dependent Conversion (`OpenNbe`)**: When a reducible conversion pair `(lhs, rhs)` contains free local variables (`fvar`s) or universe parameters (`univ_param`s) and exceeds the fast probe, the kernel quotes both operands losslessly into an isolated open-conversion channel (`Sinter/Jit/OpenDecision.lean`). The worker reduces concrete prefixes natively and compares complete normal-form readbacks via `OpenNbe.checkDefEq` (`openNbe_defEq_sound`), replying `R2=` only on witnessed syntactic readback equality.
-- **Two Explicit Trust Modes**:
-  - **Default (Verified Prediction Mode)**: Kernel verification remains active; worker predictions never bypass kernel checking unless explicitly opted in.
-  - **`LEAN_SINTER_TRUST_WORKER=1` (Worker-Settled Reflection Mode)**: Well-framed worker replies (`R20` / `R21` / `R2=`) settle the kernel conversion directly without re-running C++ tree WHNF, recording **only standard axioms** (`propext`, `Classical.choice`, `Quot.sound`). For high-assurance releases, replay emitted `.olean`s independently with stock `leanchecker --fresh`.
+Targets with `supportInterpreter`, custom link objects, libraries or link flags use the stock build. If the compiler declines a program, for example because of an unsupported C function, Lake discards the partial output and requests the normal object and link jobs. Run `lake +sinter -v build` to see the reason. Other targets and native precompilation can still require C tools.
 
-### 2. Zero-Tax Lazy `1..16`-Word Metaprogram & Tactic JIT (`src/library/ir_interpreter.cpp`)
-- **Zero Cold-File Startup Tax**: `ir_interpreter.cpp` counts calls to `1..16`-parameter IR declarations in pure C++ and **defers loading `libsinter_meta_jit.so` until the first local or directly-imported function crosses 4 calls** (`threshold = 4`). Pure-proof modules that run no hot interpreted tactics perform **`0` `dlopen` calls** (`strace`-verified) and pay zero plugin initialization overhead.
-- **Full `MetaM` / `TermElabM` / `TacticM` Arity & Ownership Fidelity**: Supports `1..16` register + stack word parameters (covering Lean 4's multi-parameter `MetaM`, `TermElabM`, and `TacticM` reader/state monad stacks), mid-loop On-Stack Replacement (OSR) on tail jumps, escaping partial applications (`pap` / `lean_apply_1..n`), `ST.Ref` (`mkRef`, `get`, `take`, `put`, `swap`), direct `libleanshared.so` C callouts, up to 128 linked procedures / 512 KiB per native image, and automatic caller retry when a callee publishes native code.
+## Kernel conversion and replay
 
-### 3. Standalone `leanchecker --fresh` & Compacted-Region Lifetime Hygiene (`src/library/module.cpp`)
-- `host/build-lean4-sinter.sh` links a standalone `bin/leanchecker` directly against the Sinter-enabled kernel (rather than stock `libleanshared.so`), and `module.cpp` flushes resident worker caches under lock before `lean_compacted_region_free` unmaps `.olean` regions.
+**Kernel trust.** The installed `lean` accepts successful worker replies for eligible conversions. This makes the worker and its code generator part of the trusted base. A refusal or malformed reply returns control to Lean. Set `LEAN_SINTER_RECHECK=1` or `LEAN_SINTER_TRUST_WORKER=0` for full kernel reduction. For independent replay, run `lake +sinter env leanchecker --fresh MyProject.Root` with the module name from your project. The checker verifies replies by default.
 
----
+The kernel first tries a bounded local reduction. For expensive comparisons against a Boolean literal, it checks the declaration dependencies and sends the closed expression to a resident `sinterc decide-worker`. Open expressions use a separate session that checks equality of both normal forms. Before Lean unmaps a module, it clears both workers' cached references.
 
-## Measured Speedups & Memory Reductions vs. Stock Lean `v4.37.1`
+## Metaprograms and tactics
 
-Every emitted `.olean` in the tables below carries `0` `native_decide` axioms and passes stock `leanchecker` replay (with byte-identical `.olean` SHA-256 hashes on all deterministic elaboration & tactic benchmarks).
+The IR interpreter counts calls to functions with 1–16 arguments. A hot function in a local or directly imported module triggers loading of `libsinter_meta_jit.so` on the fourth call. Unsupported functions continue in the interpreter.
+
+## Measured builds on Linux x86-64
+
+The following measurements used unmodified packages, stock v4.37.1 and the `sinter` alias with [Sinter 30b3346](https://github.com/emberian/sinter/commit/30b334619d1d25dcf1c4af0343982299075b9727). Times are elapsed seconds on a shared machine. Each row uses the median of three fresh runs except the single clean `FixedPrefix` comparison.
+
+| Workload | Stock | Sinter |
+|---|---:|---:|
+| Lake `examples/deps/bar`, clean build of eight modules | 2.18 s | 2.11 s |
+| `tests/meta_jit`, clean default build | 2.77 s | 3.00 s |
+| `tests/meta_jit/Module.lean` with imports built | 3.25 s | 0.57 s |
+| `tests/meta_jit/Rewrite.lean` with imports built | 3.07 s | 0.86 s |
+| `tests/meta_jit/Subset.lean` with imports built | 1.37 s | 0.67 s |
+| `+Sinter.Runtime.FixedPrefix`, clean build of 40 modules | 148.73 s | 253.24 s |
+
+The `bar` executable shrank from 6,102,432 to 27,976 bytes. Its median peak runtime RSS fell from 8,792 to 2,060 KiB. A separate process trace showed one `sinterc` invocation and no C compiler or linker. The build outputs for the C FFI examples matched the stock binaries byte for byte. All compared Lean modules produced identical `.olean` files.
+
+## Earlier measurements on individual workloads
+
+These earlier measurements cover individual workloads with worker settlement enabled. They do not measure clean builds of the entire dependency graph. The current `FixedPrefix` proof is split across several modules.
 
 ### 1. Kernel Boolean `decide` & Open-Term Conversion
 
-| Workload | Stock `lean` `v4.37.1` | `lean4-sinter` (`LEAN_SINTER_TRUST_WORKER=1`) | Speedup / Memory Delta |
+| Workload | Stock `lean` `v4.37.1` | `sinter` (worker settlement) | Speedup / Memory Delta |
 |---|---:|---:|---|
 | **`Sinter/Runtime/FixedPrefix.lean`** (`97` SSA WF goals) | `90.08 s` | **`1.98 s`** (`97 / 97` hits) | **`45.49×` faster** |
 | **`IndexSweep.lean`** | — | All kernel hits | **`28.46×` faster, `7.46×` lower RSS** |
@@ -88,13 +84,16 @@ Every emitted `.olean` in the tables below carries `0` `native_decide` axioms an
 
 ## Configuration & Environment Variables
 
-All hooks work out of the box when built with `host/build-lean4-sinter.sh`:
+These settings are optional.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `LEAN_SINTER_WORKER` | `<toolchain>/providers/bin/sinterc` | Path to `sinterc` for kernel `decide-worker` (`off` disables kernel worker) |
-| `LEAN_SINTER_TRUST_WORKER` | unset (`0`) | Set `1` to allow `decide-worker` / `OpenDecision` replies to settle kernel conversions without C++ WHNF recomputation |
-| `LEAN_SINTER_FUEL` | `512` (`lean`), `65536` (`leanchecker`) | Local `whnf_core` step probe before consulting `sinterc decide-worker` |
+| `LAKE_SINTER_BACKEND` | enabled | Set `off` to use the stock executable builder |
+| `LEAN_NUM_THREADS` | Hardware concurrency | Number of jobs requested from `sinterc` |
+| `LEAN_SINTER_WORKER` | `<toolchain>/providers/bin/sinterc` | Absolute worker path, or `off` to disable the worker and direct executable builds |
+| `LEAN_SINTER_TRUST_WORKER` | `1` in the Lean launcher, `0` in the checker | Set `0` to recompute worker results in the kernel |
+| `LEAN_SINTER_RECHECK` | unset | Set `1` to require kernel verification even when worker trust is enabled |
+| `LEAN_SINTER_FUEL` | `512` closed, `16384` open, `65536` in `leanchecker` | Local reduction budget before consulting `sinterc decide-worker` |
 | `LEAN_SINTER_TRACE` | unset | Set `1` to log kernel worker hits, byte sizes, microseconds, and refusals to `stderr` |
 | `LEAN_SINTER_DISABLE` | unset | Set `1` to disable automatic `libsinter_meta_jit.so` loading in `ir_interpreter.cpp` |
 | `LEAN_SINTER_META_LIB` | `<toolchain>/lib/lean/libsinter_meta_jit.so` | Explicit override path for `libsinter_meta_jit.so` (also enables JIT on transitive-only callbacks) |

@@ -19,8 +19,7 @@ open System (FilePath)
 The build function definition for a Lean executable.
 -/
 
-def LeanExe.recBuildExe (self : LeanExe) : FetchM (Job FilePath) :=
-  withRegisterJob s!"{self.name}:exe" <| withCurrPackage self.pkg do
+private def LeanExe.buildWithLeanc (self : LeanExe) : FetchM (Job FilePath) := do
   let infoJob ←
     if self.supportInterpreter
     then self.root.linkInfoExport.fetch
@@ -29,6 +28,96 @@ def LeanExe.recBuildExe (self : LeanExe) : FetchM (Job FilePath) :=
     let args := self.exeOnlyLinkArgs ++ info.args
     addPureTrace self.exeOnlyLinkArgs "LeanExe.exeOnlyLinkArgs"
     buildLeanExeSync self.file info.objs info.libs args self.sharedLean
+
+private def sinterWorker? : FetchM (Option FilePath) := do
+  if (← IO.getEnv "LAKE_SINTER_BACKEND") == some "off" then return none
+  let sysroot ← getLeanSysroot
+  let worker := match ← IO.getEnv "LEAN_SINTER_WORKER" with
+    | some path => FilePath.mk path
+    | none => sysroot / "providers" / "bin" / "sinterc"
+  if worker.isAbsolute && (← worker.pathExists) then return some worker
+  return none
+
+private def runSinter (worker libDir : FilePath) (inputs : Array FilePath)
+    (output : FilePath) : IO Unit := do
+  let threads := (← IO.getEnv "LEAN_NUM_THREADS").bind String.toNat?
+  let jobs := max 1 (threads.getD (System.Platform.Internal.getHardwareConcurrency ()).toNat)
+  let compile := fun (manifest : FilePath) => do
+    let args := #["compile-olean", "--lib-list", manifest.toString] ++ inputs.map toString ++
+      #["--allow-partial", "--jobs", toString jobs, "--exe", "-o", output.toString]
+    let catalog := libDir / "sinter-catalog.bin"
+    let args := if ← catalog.pathExists then args ++ #["--catalog", catalog.toString] else args
+    let result ← IO.Process.output {cmd := worker.toString, args}
+    unless result.exitCode == 0 && (← output.pathExists) do
+      throw <| IO.userError s!"sinterc exited with {result.exitCode}: {result.stderr.trimAscii}"
+  let manifest := libDir / "sinter-oleans.txt"
+  if ← manifest.pathExists then
+    compile manifest
+  else
+    -- A standalone worker can also be used with a source-built sysroot.
+    IO.FS.withTempFile fun handle path => do
+      for name in ["Init", "Std", "Lean", "Lake"] do
+        let root ← IO.FS.realPath (libDir / name)
+        for file in ← root.walkDir do
+          if file.extension == some "olean" then handle.putStrLn file.toString
+        handle.putStrLn (← IO.FS.realPath (libDir / s!"{name}.olean")).toString
+      handle.flush
+      compile path
+
+private def LeanExe.trySinter (self : LeanExe) (worker : FilePath)
+    (inputs : Array FilePath) : JobM (Option FilePath) := do
+  addLeanTrace
+  addPlatformTrace
+  addPureTrace "sinterc compile-olean --allow-partial --exe"
+  let .ok hash ← (computeFileHash worker).toBaseIO | return none
+  addTrace (.ofHash hash worker.toString)
+  -- The module system can change a private definition without changing
+  -- the public olean. Sinter reads both companions when they are present.
+  for input in inputs do
+    for ext in ["server", "private"] do
+      let file := input.addExtension ext
+      if ← file.pathExists then
+        addTrace (← fetchFileTrace file)
+  let saved ← readTraceFile (self.file.addExtension "trace")
+  if ← saved.replayIfUpToDate self.file (← getTrace) then
+    setTrace (← fetchFileTrace self.file)
+    return some self.file
+  if ← getNoBuild then return none
+  -- Keep a previous leanc output and its trace intact on compiler refusal.
+  IO.FS.withTempDir fun dir => do
+    let tmp := dir / self.fileName
+    let libDir ← getLeanLibDir
+    if let .error e ← (runSinter worker libDir inputs tmp).toBaseIO then
+      logVerbose s!"{self.name}: {e}, falling back to leanc"
+      return none
+    let art ← buildArtifactUnlessUpToDate self.file (ext := FilePath.exeExtension)
+        (exe := true) (restore := true) do
+      logVerbose s!"{worker} compile-olean ({inputs.size} modules) --exe -o {self.file}"
+      createParentDirs self.file
+      copyFile tmp self.file
+      let rx := {read := true, execution := true : IO.AccessRight}
+      IO.setAccessRights self.file ⟨{rx with write := true}, rx, rx⟩
+    return some art.path
+
+def LeanExe.recBuildExe (self : LeanExe) : FetchM (Job FilePath) :=
+  withRegisterJob s!"{self.name}:exe" <| withCurrPackage self.pkg do
+  let root := self.root
+  if self.supportInterpreter || !root.lib.moreLinkObjs.isEmpty || !root.lib.moreLinkLibs.isEmpty ||
+      !self.linkArgs.isEmpty || !self.weakLinkArgs.isEmpty then
+    return ← self.buildWithLeanc
+  let some worker ← sinterWorker? | return ← self.buildWithLeanc
+  -- Fetching link info schedules the entire native build. Defer it until refusal.
+  let rootJob ← root.olean.fetch
+  let imports ← (← root.transImports.fetch).await
+  if imports.any (fun mod => !mod.lib.moreLinkObjs.isEmpty || !mod.lib.moreLinkLibs.isEmpty) then
+    return ← self.buildWithLeanc
+  let jobs ← imports.mapM fun mod => mod.olean.fetch
+  -- The last input determines the entry point.
+  (Job.collectArray (jobs.push rootJob) "oleans").bindM fun inputs => do
+    if let some file ← self.trySinter worker inputs then
+      return .ofTask <| .pure <| .ok file {trace := ← getTrace}
+    newTrace
+    self.buildWithLeanc
 
 /-- The facet configuration for the builtin `LeanExe.exeFacet`. -/
 public def LeanExe.exeFacetConfig : LeanExeFacetConfig exeFacet :=

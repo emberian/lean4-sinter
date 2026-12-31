@@ -65,11 +65,15 @@ static bool panic_head(name const & n) {
 class audit {
     environment const & env;
     declarations const & previous;
+    // Follow the local type and let value. Quotation keeps the fvar rigid.
+    local_ctx const * context;
+    std::unordered_set<name,name_hash_fn> seen;
+    std::vector<name> vars;
     std::vector<name> todo;
     void need(name const & n) {
         if (previous.count(n) || added.count(n)) return;
         auto d = env.find(n);
-        if (!d) throw refused{n};
+        if (!d || (context && d->is_opaque())) throw refused{n};
         if (d->is_axiom() && n != name("propext") && n != name{"Quot","sound"} &&
             n != name{"Classical","choice"} && !(n == name("lcUnreachable") && d->is_unsafe()))
             throw refused{n};
@@ -78,6 +82,8 @@ class audit {
     }
     void scan(expr const & e) {
         for_each(e,[&](expr const & t) {
+            if (context && is_fvar(t) && seen.insert(fvar_name(t)).second)
+                vars.push_back(fvar_name(t));
             if (is_const(t)) need(const_name(t));
             if (is_proj(t)) need(proj_sname(t));
             return true;
@@ -85,9 +91,17 @@ class audit {
     }
 public:
     declarations added;
-    audit(environment const & e, declarations const & prev): env(e), previous(prev) {}
-    void check(expr const & e) {
+    audit(environment const & e, declarations const & prev, local_ctx const * ctx):
+        env(e), previous(prev), context(ctx) {}
+    void check(expr const & e, expr const * rhs) {
         scan(e);
+        if (rhs) scan(*rhs);
+        for (size_t i = 0; i < vars.size(); ++i) {
+            auto d = context->find_local_decl(vars[i]);
+            if (!d) throw unsupported{};
+            scan(d->get_type());
+            if (auto v = d->get_value()) scan(*v);
+        }
         for (size_t i = 0; i < todo.size(); ++i) {
             auto d = added.at(todo[i]);
             scan(d.get_type());
@@ -207,7 +221,7 @@ class quotation {
     // The graph ABI keeps every argument slot but reads neither type
     // annotations nor binder names. Rule RHSs are kernel-generated
     // telescopes over the motives, alternatives and constructor fields.
-    bool compact, rule_rhs = false;
+    bool graph, compact, exact, rule_rhs = false;
     buffer<expr> locals;
     local_ctx ctx;
     name_generator fresh;
@@ -241,7 +255,7 @@ class quotation {
         return local.is_prop(local.infer(instantiate_rev(e,locals)));
     }
     word under(expr const & e, unsigned depth) {
-        if (compact && rule_rhs) return ex(is_let(e) ? let_body(e) : binding_body(e),depth+1);
+        if (exact || (compact && rule_rhs)) return ex(is_let(e) ? let_body(e) : binding_body(e),depth+1);
         flet<local_ctx> save(ctx,ctx);
         expr x = is_let(e) ?
             ctx.mk_local_decl(fresh,let_name(e),instantiate_rev(let_type(e),locals),
@@ -258,14 +272,17 @@ class quotation {
         if (depth > 4096) throw unsupported{};
         auto sub = [&](expr const & a) { return ex(a,depth+1); };
         if (compact && (is_pi(e) || (is_sort(e) && !is_eqp(e,erased)))) return sub(erased);
-        if (!spine && (is_app(e) || is_lambda(e) || is_const(e) || is_let(e) || is_proj(e)) && irrelevant(e))
+        if (!exact && !spine && (is_app(e) || is_lambda(e) || is_const(e) || is_let(e) || is_proj(e)) && irrelevant(e))
             return sub(erased);
-        if (is_app(e) && is_const(get_app_fn(e)) && panic_head(const_name(get_app_fn(e))))
+        if (!exact && is_app(e) && is_const(get_app_fn(e)) && panic_head(const_name(get_app_fn(e))))
             return sub(get_app_fn(e));
         word tag, a = 0, b = 0, c = 0;
         switch (e.kind()) {
         case expr_kind::MData: return sub(mdata_expr(e));
         case expr_kind::BVar: tag = big(bvar_idx(e)) << 8; a = num(bvar_idx(e)); break;
+        case expr_kind::FVar:
+            if (!exact || current != root) throw unsupported{};
+            tag = 1; a = nm(fvar_name(e)); break;
         case expr_kind::Sort: tag = 2; a = lvl(sort_level(e)); break;
         case expr_kind::Const:
             tag = 3; need(const_name(e)); a = nm(const_name(e)); b = list(compact ? levels() : const_levels(e)); break;
@@ -287,7 +304,7 @@ class quotation {
         }
         exprs.put(tag); exprs.put(a); exprs.put(b); exprs.put(c);
         word idx = exprs.row();
-        if (!has_loose_bvars(e)) es.emplace(e.raw(),idx);
+        if (exact || !has_loose_bvars(e)) es.emplace(e.raw(),idx);
         return idx;
     }
     void putNames(names const & xs, bool follow = true) {
@@ -333,15 +350,15 @@ class quotation {
             need(d.to_constructor_val().get_induct());
             return;
         }
-        if (panic_head(n) && (d.is_definition() || (n == name("lcUnreachable") && d.is_unsafe()))) return;
-        if (n == name{"System","Platform","getNumBits"} && d.is_opaque() && sizeof(size_t) == 8) {
+        if (!exact && panic_head(n) && (d.is_definition() || (n == name("lcUnreachable") && d.is_unsafe()))) return;
+        if (!exact && n == name{"System","Platform","getNumBits"} && d.is_opaque() && sizeof(size_t) == 8) {
             need(name{"Subtype","mk"});
             return;
         }
         if (d.is_axiom() || d.is_opaque()) throw refused{n};
         // The kernel itself has literal reductions for these operations.
         // The recipient recognizes exactly these structural names.
-        if (d.is_definition() && d.to_definition_val().get_safety() == definition_safety::safe &&
+        if (!exact && d.is_definition() && d.to_definition_val().get_safety() == definition_safety::safe &&
             n.is_string() && n.get_prefix() == name("Nat")) {
             auto op = n.get_string().to_std_string();
             if (op == "shiftLeft" || op == "shiftRight" || op == "land" || op == "lor" ||
@@ -402,8 +419,13 @@ class quotation {
 public:
     declarations added;
     slab exprs;
-    quotation(environment const & e, declarations const & prev, bool graph):
-        env(e), sent(prev), compact(graph), checker(e) {}
+    quotation(environment const & e, declarations const & prev, size_t closure_size, bool pair):
+        env(e), sent(prev),
+        // Above 384 declarations the ordinary worker uses lazy SSA, which can
+        // misreduce Boolean checks over arrays. Use the graph evaluator
+        // there, keeping full telescopes until the large-closure cutoff.
+        graph(!pair && closure_size > 384), compact(!pair && closure_size > 2048),
+        exact(pair), checker(e) {}
     // The path is used only to decline subsequent probes. A negative
     // entry can never supply a Bool or populate the kernel WHNF cache.
     std::vector<constant_info> refusalPath() const {
@@ -414,7 +436,7 @@ public:
         }
         return result;
     }
-    std::string encode(expr const & goal) {
+    std::string encode(expr const & goal, expr const * rhs) {
         auto valid = [&](name const & n, size_t i) {
             auto d = env.find(n);
             return d && d->is_constructor() && d->to_constructor_val().get_induct() == name("Bool") &&
@@ -425,10 +447,14 @@ public:
             type->to_inductive_val().get_ncnstrs() != 2 ||
             !valid(name{"Bool","false"},0) || !valid(name{"Bool","true"},1))
             throw unsupported{};
+        // An open frame uses the two expression slots of a private envelope.
+        // Neither the envelope nor any of its locals enters the declaration index.
         expr ty = mk_const(name("Bool"));
-        decl.row(); decl.put(0); decl.put(nm(name(compact ? "_sinterKernelGraph" : "_sinterKernelGoal"))); decl.put(0);
-        need(name("Bool"));
-        decl.put(ex(ty,0,true)); decl.put(ex(goal)); decl.put(0); decl.put(0);
+        decl.row(); decl.put(0);
+        decl.put(nm(name(exact ? "_sinterKernelOpen" : graph ? "_sinterKernelGraph" : "_sinterKernelGoal")));
+        decl.put(0);
+        if (!exact) need(name("Bool"));
+        decl.put(ex(exact ? goal : ty,0,true)); decl.put(ex(rhs ? *rhs : goal)); decl.put(0); decl.put(0);
         for (current = 0; current < todo.size(); ++current) {
             name n = todo[current];
             emit(n);
@@ -443,6 +469,55 @@ public:
         return std::to_string(frame.data.size()) + "\n" + frame.data;
     }
 };
+// The fast equations in CicDefEq assume the ordinary Init operations.
+// Check their defining instances with fresh, rigid parameters in this
+// environment. Cached declarations are pinned and revalidated on each delta.
+// Nat literal arithmetic is a primitive of type_checker::reduce_nat.
+static void check_equations(environment const & env, declarations const & added) {
+    if (added.empty()) return;
+    level u = mk_univ_param(name("u"));
+    local_ctx ctx;
+    name_generator gen;
+    auto var = [&](expr const & ty) { return ctx.mk_local_decl(gen,name(),ty); };
+    expr b = mk_const(name("Bool")), f = mk_const(name{"Bool","false"}), t = mk_const(name{"Bool","true"});
+    expr a = var(mk_sort(mk_succ(u))), x = var(a);
+    expr list = mk_app(mk_const(name("List"),{u}),a);
+    expr nil = mk_app(mk_const(name{"List","nil"},{u}),a);
+    expr cons = mk_app(mk_const(name{"List","cons"},{u}),a,x);
+    expr xs = var(list), ys = var(list), p = var(mk_pi(name(),a,b)), z = var(b);
+    expr m = var(mk_pi(name(),b,mk_sort(u))), l = var(mk_app(m,f)), r = var(mk_app(m,t));
+    type_checker tc(env,ctx);
+    auto eq = [&](expr const & left, expr const & right) {
+        if (!tc.is_def_eq(tc.check(left),tc.check(right)) || !tc.is_def_eq(left,right))
+            throw unsupported{};
+    };
+    expr both = mk_const(name{"Bool","and"});
+    if (added.count(name{"Bool","and"}) || added.count(name{"List","all"})) {
+        eq(mk_app(both,f,z),f);
+        eq(mk_app(both,t,z),z);
+    }
+    if (added.count(name{"List","append"})) {
+        expr app = mk_app(mk_const(name{"List","append"},{u}),a);
+        eq(mk_app(app,nil,ys),ys);
+        eq(mk_app(app,mk_app(cons,xs),ys),mk_app(cons,mk_app(app,xs,ys)));
+    }
+    if (added.count(name{"List","all"})) {
+        expr all = mk_app(mk_const(name{"List","all"},{u}),a);
+        eq(mk_app(all,nil,p),t);
+        eq(mk_app(all,mk_app(cons,xs),p),mk_app(both,mk_app(p,x),mk_app(all,xs,p)));
+    }
+    if (added.count(name{"Bool","casesOn"})) {
+        expr cases = mk_const(name{"Bool","casesOn"},{u});
+        eq(mk_app(cases,m,f,l,r),l);
+        eq(mk_app(cases,m,t,l,r),r);
+    }
+    if (added.count(name{"Bool","rec"})) {
+        expr rec = mk_const(name{"Bool","rec"},{u});
+        eq(mk_app(rec,m,l,r,f),l);
+        eq(mk_app(rec,m,l,r,t),r);
+    }
+}
+
 class worker {
     std::mutex lock;
     int fd = -1;
@@ -523,7 +598,13 @@ class worker {
     }
 public:
     ~worker() { stop(); }
-    int query(environment const & env, expr const & e, char const * path, bool trace) {
+    void reset() {
+        std::lock_guard<std::mutex> guard(lock);
+        blocked.clear();
+        stop();
+    }
+    int query(environment const & env, expr const & e, char const * path, bool trace,
+              expr const * rhs, local_ctx const * ctx) {
         std::lock_guard<std::mutex> guard(lock);
         using namespace std::chrono;
         auto startTime = steady_clock::now();
@@ -533,15 +614,17 @@ public:
             auto now = env.find(n);
             if (!now || now->raw() != d.raw()) { stop(); break; }
         }
-        if (refusedBefore(env,e)) throw refused{blocked.front().get_name()};
-        audit a(env,audited);
-        a.check(e);
+        if (refusedBefore(env,e) || (rhs && refusedBefore(env,*rhs)))
+            throw refused{blocked.front().get_name()};
+        audit a(env,audited,ctx);
+        a.check(e,rhs);
+        if (rhs) check_equations(env,a.added);
         // Switch only at a session boundary or monotonically as the
         // source closure grows. A compact request must never go to SSA.
-        quotation q(env,sent,audited.size()+a.added.size() > 2048);
+        quotation q(env,sent,audited.size()+a.added.size(),rhs != nullptr);
         std::string rq;
         try {
-            rq = q.encode(e);
+            rq = q.encode(e,rhs);
         } catch (refused const &) {
             blocked = q.refusalPath();
             if (trace) {
@@ -552,12 +635,13 @@ public:
             throw;
         }
         auto encoded = steady_clock::now();
-        if (trace) std::fprintf(stderr,"sinter: send decls=%zu nodes=%u bytes=%zu quote_us=%lld audited=%zu\n",
-            q.added.size(),q.exprs.count,rq.size(),(long long)duration_cast<microseconds>(encoded-startTime).count(),a.added.size());
+        if (trace) std::fprintf(stderr,"sinter: %ssend decls=%zu nodes=%u bytes=%zu quote_us=%lld audited=%zu\n",
+            rhs ? "open " : "",q.added.size(),q.exprs.count,rq.size(),
+            (long long)duration_cast<microseconds>(encoded-startTime).count(),a.added.size());
         if (fd < 0 && !start(path)) return -1;
         char reply[4];
         if (!exchange(rq,reply,4) || reply[0] != 'R' || reply[1] != '2' || reply[3] != '\n' ||
-            (reply[2] != '0' && reply[2] != '1')) {
+            (reply[2] != '?' && (rhs ? reply[2] != '=' : (reply[2] != '0' && reply[2] != '1')))) {
             if (trace) std::fprintf(stderr, "sinter: worker refusal or malformed reply\n");
             stop();
             return -1;
@@ -568,18 +652,43 @@ public:
         sent.merge(q.added);
         for (auto const & [n,d] : a.added) mark_mt(d.raw());
         audited.merge(a.added);
+        // R2? commits the declaration delta, but supplies no conversion.
+        if (reply[2] == '?') {
+            if (trace) std::fprintf(stderr, "sinter: worker declined query, retained table\n");
+            return -1;
+        }
+        if (rhs) {
+            if (trace) std::fprintf(stderr, "sinter: open equal worker_us=%lld\n",
+                (long long)duration_cast<microseconds>(steady_clock::now()-encoded).count());
+            return 1;
+        }
         int answer = reply[2] - '0';
         if (trace) std::fprintf(stderr, "sinter: native worker_us=%lld bool=%d\n",
             (long long)duration_cast<microseconds>(steady_clock::now()-encoded).count(),answer);
         return answer;
     }
 };
+
+static worker & resident(bool open) {
+    // An erased declaration must never satisfy an exact delta lookup.
+    static worker closed, pairs;
+    return open ? pairs : closed;
+}
 #endif
 
-static int reduce(environment const & env, expr const & term, char const * path, bool trace) {
+// Compacted objects are not kept alive by a constant_info reference.
+// Drop both workers' environments and all local references before unmapping.
+void before_region_free() {
 #if defined(__linux__) && defined(__x86_64__)
-    static worker w;
-    try { return w.query(env,term,path,trace); }
+    resident(false).reset();
+    resident(true).reset();
+#endif
+}
+
+static int reduce(environment const & env, expr const & term, char const * path, bool trace,
+                  expr const * rhs = nullptr, local_ctx const * ctx = nullptr) {
+#if defined(__linux__) && defined(__x86_64__)
+    try { return resident(rhs != nullptr).query(env,term,path,trace,rhs,ctx); }
     catch (refused const & r) {
         if (trace) std::cerr << "sinter: rejected " << r.reason << "\n";
         return -1;
