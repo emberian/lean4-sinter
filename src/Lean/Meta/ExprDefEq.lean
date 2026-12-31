@@ -2524,6 +2524,7 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
     else
       return m!"{t} =?= {s}") do
   checkSystem "isDefEq"
+  Sinter.tick
   whenUndefDo (isDefEqQuick t s) do
   whenUndefDo (isDefEqProofIrrel t s) do
   /-
@@ -2586,7 +2587,7 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
       trace[Meta.isDefEq.cache] "cache hit 'false' for {t} =?= {s}"
       return false
     | .undef =>
-      let result ← isExprDefEqExpensive t s
+      let result ← Sinter.withDefEq t s (isExprDefEqExpensive t s)
       if numPostponed == (← getNumPostponed) then
         trace[Meta.isDefEq.cache] "cache {result} for {t} =?= {s}"
         cacheResult k result

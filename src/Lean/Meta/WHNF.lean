@@ -14,6 +14,8 @@ public import Lean.Meta.CtorRecognizer
 public import Lean.Meta.Match.MatcherInfo
 public import Lean.Meta.Match.MatchPatternAttr
 public import Lean.Meta.Transform
+import Lean.Util.FoldConsts
+import Init.While
 import Init.Data.String.Csimp
 import Init.Data.Range.Polymorphic.Iterators
 
@@ -652,6 +654,133 @@ partial def consumeUnusedLet (e : Expr) (consumeNondep : Bool := false) : Expr :
   | .letE _ _ _ b nondep => if b.hasLooseBVars || (nondep && !consumeNondep) then e else consumeUnusedLet b consumeNondep
   | _ => e
 
+namespace Sinter
+
+@[extern "lean_sinter_meta_available"]
+private opaque available : BaseIO Bool
+@[extern "lean_sinter_meta_begin"]
+private opaque start (state : @& IO.Ref State) (pair : Bool) : BaseIO Unit
+@[extern "lean_sinter_meta_tick"]
+private opaque exhausted (state : @& IO.Ref State) : BaseIO Bool
+@[extern "lean_sinter_meta_end"]
+private opaque finish : BaseIO Unit
+
+private builtin_initialize exhaustedId : InternalExceptionId ← registerInternalExceptionId `sinterExhausted
+
+@[inline] def tick : MetaM Unit := fun _ state => do
+  if ← exhausted state then throw <| .internal exhaustedId
+
+private def enabled : MetaM Bool := do
+  unless ← available do return false
+  let ctx ← read
+  let c := ctx.config
+  return (c.transparency == .default || c.transparency == .all) &&
+    ctx.customCanUnfoldPredicate?.isNone && !ctx.trackZetaDelta &&
+    (c.canUnfoldPredicateConfig matches .default) && c.proofIrrelevance && c.etaStruct == .all &&
+    c.iota && c.beta && c.zeta && c.zetaDelta && c.zetaHave && c.zetaUnused &&
+    c.proj == .yesWithDelta && c.stringLitToCtor
+
+-- The kernel does not know about scoped reducibility attributes. Check even
+-- previously quoted bodies in the current elaboration environment. Never
+-- wait for a pending kernel task or expose a private body via the worker.
+private def environment? (roots : Array Name) : MetaM (Option Kernel.Environment) := do
+  let env ← getEnv
+  unless ← IO.hasFinished env.checked do return none
+  let kenv := env.toKernelEnv
+  let all := (← getTransparency) == .all
+  let mut todo := roots
+  let mut seen : NameHashSet := {}
+  let mut i := 0
+  while h : i < todo.size do
+    let n := todo[i]
+    i := i + 1
+    if i % 256 == 0 then checkSystem "sinter"
+    if seen.contains n then continue
+    seen := seen.insert n
+    let some info := kenv.find? n | return none
+    if let .defnInfo d := info then
+      unless (env.findAsync? n).any (·.kind == .defn) do return none
+      if !all && (← isIrreducible n) then return none
+      todo := d.value.foldConsts todo fun n ns => ns.push n
+    if let .recInfo r := info then
+      for rule in r.rules do
+        todo := rule.rhs.foldConsts todo fun n ns => ns.push n
+  return some kenv
+
+-- Count real Meta steps across nested calls. Only the outermost candidate
+-- catches exhaustion. Preserve completed cache entries on rollback.
+@[specialize] private def withBudget (pair : Bool) (run : MetaM α) (probe : MetaM (Option α)) : MetaM α := do
+  (fun _ state => liftM (start state pair) : MetaM Unit)
+  try
+    let saved ← Meta.saveState
+    catchInternalId exhaustedId run fun _ => do
+      saved.restore
+      checkSystem "sinter"
+      let result? ← probe
+      checkSystem "sinter"
+      if let some result := result? then return result
+      run
+  finally
+    finish
+
+@[extern "lean_sinter_reduce_bool_expr"]
+private opaque reduceBool (env : @& Kernel.Environment) (e : @& Expr) : BaseIO UInt8
+@[extern "lean_sinter_def_eq_expr"]
+private opaque defEq (env : @& Kernel.Environment) (lctx : @& LocalContext)
+    (t s : @& Expr) : BaseIO Bool
+
+private def reduceBool? (e : Expr) : MetaM (Option Expr) := do
+  let some env ← environment? e.getUsedConstants | return none
+  match ← reduceBool env e with
+  | 0 => return some (mkConst ``Bool.false)
+  | 1 => return some (mkConst ``Bool.true)
+  | _ => return none
+
+private def defEq? (t s : Expr) : MetaM (Option Bool) := do
+  let lctx ← getLCtx
+  if t.hasFVar || s.hasFVar then
+    unless lctx.all fun d => !d.type.hasMVar && !(d.value? true).any (·.hasMVar) do return none
+  let some env ← environment? (t.getUsedConstants ++ s.getUsedConstants) | return none
+  return if ← defEq env lctx t s then some true else none
+
+/-- Give a cache miss in the unifier a shared budget for WHNF and conversion. -/
+def withDefEq (t s : Expr) (run : MetaM Bool) : MetaM Bool := do
+  if t.hasMVar || s.hasMVar || t.hasLooseBVars || s.hasLooseBVars then return ← run
+  unless ← enabled do return ← run
+  -- Leave congruence at rigid heads to Meta. In particular, the useful
+  -- conversion in an indexed family is between the indices.
+  let env ← getEnv
+  let reducibleHead (e : Expr) := match e.getAppFn with
+    | .const n _ => (env.findAsync? n).any (fun i => i.kind == .defn || i.kind == .recursor)
+    | .proj .. | .letE .. | .lam .. => true
+    | _ => false
+  unless reducibleHead t || reducibleHead s do return ← run
+  let literal (e : Expr) := e.isConstOf ``Bool.true || e.isConstOf ``Bool.false
+  let (e, target) := if literal t then (s, t) else (t, s)
+  if literal target && !e.hasFVar && !e.hasLevelParam then
+    let key ← mkExprConfigCacheKey e
+    if let some bit := (← get).cache.whnf.find? key then
+      if bit == target then return true
+      return ← run
+    withBudget false run do
+      let some bit ← reduceBool? e | return none
+      modify fun st => { st with cache.whnf := st.cache.whnf.insert key bit }
+      return if bit == target then some true else none
+  else
+    withBudget true run (defEq? t s)
+
+private def boolCandidate (e : Expr) : MetaM Bool := do
+  if e.hasMVar || e.hasLooseBVars || e.hasFVar || e.hasLevelParam then return false
+  unless ← enabled do return false
+  let .const n _ := e.getAppFn | return false
+  let some d := (← getEnv).findAsync? n | return false
+  unless d.kind matches .defn do return false
+  unless ← IO.hasFinished d.sig do return false
+  let type := d.toConstantVal.type
+  return type.getForallBody.isConstOf ``Bool && type.getForallArity == e.getAppNumArgs
+
+end Sinter
+
 /--
 Apply beta-reduction, zeta-reduction (i.e., unfold let local-decls), iota-reduction,
 expand let-expressions, expand assigned meta-variables, unfold aux declarations.
@@ -661,6 +790,7 @@ partial def whnfCore (e : Expr) : MetaM Expr :=
 where
   go (e : Expr) : MetaM Expr := do
     whnfEasyCases e fun e => do
+      Sinter.tick
       trace[Meta.whnf] e
       match e with
       | .const ..  => pure e
@@ -1146,7 +1276,9 @@ partial def whnfImp (e : Expr) : MetaM Expr :=
       match (← get).cache.whnf.find? key with
       | some e' => pure e'
       | none    =>
-        let r ← whnfUncached e
+        let r ← if ← Sinter.boolCandidate e then
+          Sinter.withBudget false (whnfUncached e) (Sinter.reduceBool? e)
+        else whnfUncached e
         modify fun s => { s with cache.whnf := s.cache.whnf.insert key r }
         return r
     else

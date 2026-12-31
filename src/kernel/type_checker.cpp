@@ -57,6 +57,72 @@ static expr * g_nat_xor      = nullptr;
 static expr * g_nat_shiftLeft  = nullptr;
 static expr * g_nat_shiftRight = nullptr;
 
+// A Meta reduction can enter both WHNF and conversion. Charge their nested
+// calls to one budget, scoped to this MetaM state (not unrelated tasks that
+// the runtime may run on the same thread). Lean clears it in a finally block.
+static thread_local object * g_meta_owner = nullptr;
+static thread_local unsigned g_meta_left = 0;
+static bool g_sinter_meta = false;
+static unsigned g_meta_bool_fuel = 0, g_meta_pair_fuel = 0;
+
+extern "C" LEAN_EXPORT uint8_t lean_sinter_meta_available() {
+    return g_sinter_meta && !g_meta_owner && !sinter::in_stock && !sinter::fuel;
+}
+
+extern "C" LEAN_EXPORT obj_res lean_sinter_meta_begin(b_obj_arg state, uint8_t pair) {
+    g_meta_owner = state;
+    g_meta_left = pair ? g_meta_pair_fuel : g_meta_bool_fuel;
+    return box(0);
+}
+
+extern "C" LEAN_EXPORT uint8_t lean_sinter_meta_tick(b_obj_arg state) {
+    if (g_meta_owner != state || g_meta_left == UINT_MAX) return false;
+    if (g_meta_left) { --g_meta_left; return false; }
+    g_meta_left = UINT_MAX; // A decline resumes Meta without another probe.
+    return true;
+}
+
+extern "C" LEAN_EXPORT obj_res lean_sinter_meta_end() {
+    g_meta_owner = nullptr;
+    return box(0);
+}
+
+// 0 and 1 are Bool constructors. All other outcomes leave WHNF to Meta.
+extern "C" LEAN_EXPORT uint8_t lean_sinter_reduce_bool_expr(b_obj_arg env, b_obj_arg e) {
+    if (!g_sinter_meta || sinter::in_stock || sinter::fuel) return 2;
+    try {
+        environment kenv(env, true);
+        expr term(e, true);
+        if (!sinter::ground(term)) return 2;
+        flet<bool> disable(sinter::in_stock, true);
+        type_checker tc(kenv);
+        if (!is_constant(tc.whnf(tc.infer(term)), name("Bool"))) return 2;
+        int bit = sinter::reduce(kenv, term, g_sinter_path.c_str(), g_sinter_trace);
+        if (g_sinter_trace) std::fprintf(stderr, "sinter: meta bool=%d\n", bit);
+        return bit < 0 ? 2 : bit;
+    } catch (...) {
+        return 2;
+    }
+}
+
+extern "C" LEAN_EXPORT uint8_t lean_sinter_def_eq_expr(b_obj_arg env, b_obj_arg lctx,
+                                                        b_obj_arg lhs, b_obj_arg rhs) {
+    if (!g_sinter_meta || sinter::in_stock || sinter::fuel) return false;
+    try {
+        environment kenv(env, true);
+        local_ctx ctx(lctx, true);
+        expr t(lhs, true), s(rhs, true);
+        if (has_mvar(t) || has_mvar(s) || has_loose_bvars(t) || has_loose_bvars(s)) return false;
+        flet<bool> disable(sinter::in_stock, true);
+        int r = sinter::reduce(kenv, t, g_sinter_path.c_str(), g_sinter_trace, &s, &ctx);
+        if (g_sinter_trace) std::fprintf(stderr, "sinter: meta pair=%d\n", r);
+        // A negative reply says nothing about Meta's additional heuristics.
+        return r == 1;
+    } catch (...) {
+        return false;
+    }
+}
+
 type_checker::state::state(environment const & env):
     m_env(env), m_ngen(*g_kernel_fresh) {}
 
@@ -1344,6 +1410,10 @@ void initialize_type_checker() {
     // Open comparisons include many ordinary congruence checks. Quoting
     // them too early costs more than completing them locally.
     g_sinter_open_fuel = budget(16384);
+    char const * meta = getenv("LEAN_SINTER_META");
+    g_sinter_meta = !g_sinter_path.empty() && (!meta || std::string(meta) != "off");
+    g_meta_bool_fuel = budget(8192);
+    g_meta_pair_fuel = budget(4096);
 #endif
     g_eager_reduce = new name{"eagerReduce"};
     g_dont_care    = new_persistent_expr_const("dontcare");
