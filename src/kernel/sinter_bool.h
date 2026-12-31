@@ -141,14 +141,22 @@ public:
     declarations added;
     audit(environment const & e, declarations const & prev, local_ctx const * ctx):
         env(e), previous(prev), context(ctx) {}
-    void check(expr const & e, expr const * rhs) {
+    void check(expr const & e, expr const * rhs, b_obj_arg spines) {
         scan(e);
         if (rhs) scan(*rhs);
+        // The worker sees fresh locals. Also audit every original spine,
+        // including dependencies hidden in an argument of a metavariable.
+        if (spines)
+            for (size_t i = 0; i < lean_array_size(spines); ++i)
+                scan(expr(lean_array_get_core(spines,i),true));
         for (size_t i = 0; i < vars.size(); ++i) {
             auto d = context->find_local_decl(vars[i]);
-            if (!d) throw unsupported{};
+            if (!d || has_mvar(d->get_type())) throw unsupported{};
             scan(d->get_type());
-            if (auto v = d->get_value()) scan(*v);
+            if (auto v = d->get_value()) {
+                if (has_mvar(*v)) throw unsupported{};
+                scan(*v);
+            }
         }
         for (size_t i = 0; i < todo.size(); ++i) {
             auto d = added.at(todo[i]);
@@ -533,8 +541,8 @@ static void check_equations(environment const & env, declarations const & added)
     expr cons = mk_app(mk_const(name{"List","cons"},{u}),a,x);
     expr xs = var(list), ys = var(list), p = var(mk_pi(name(),a,b)), z = var(b);
     expr m = var(mk_pi(name(),b,mk_sort(u))), l = var(mk_app(m,f)), r = var(mk_app(m,t));
-    type_checker tc(env,ctx);
     auto eq = [&](expr const & left, expr const & right) {
+        type_checker tc(env,ctx);
         if (!tc.is_def_eq(tc.check(left),tc.check(right)) || !tc.is_def_eq(left,right))
             throw unsupported{};
     };
@@ -552,6 +560,43 @@ static void check_equations(environment const & env, declarations const & added)
         expr all = mk_app(mk_const(name{"List","all"},{u}),a);
         eq(mk_app(all,nil,p),t);
         eq(mk_app(all,mk_app(cons,xs),p),mk_app(both,mk_app(p,x),mk_app(all,xs,p)));
+    }
+    expr nat_ty = mk_const(name("Nat")), zero = mk_lit(literal(nat(0)));
+    expr succ = mk_const(name{"Nat","succ"});
+    if (added.count(name{"List","length"})) {
+        expr len = mk_app(mk_const(name{"List","length"},{u}),a);
+        eq(mk_app(len,nil),zero);
+        eq(mk_app(len,mk_app(cons,xs)),mk_app(succ,mk_app(len,xs)));
+    }
+    if (added.count(name{"List","map"}) || added.count(name{"List","foldl"})) {
+        level v = mk_univ_param(name("v"));
+        expr c = var(mk_sort(mk_succ(v)));
+        if (added.count(name{"List","map"})) {
+            expr g = var(mk_pi(name(),a,c));
+            expr map = mk_app(mk_const(name{"List","map"},{u,v}),a,c,g);
+            eq(mk_app(map,nil),mk_app(mk_const(name{"List","nil"},{v}),c));
+            eq(mk_app(map,mk_app(cons,xs)),
+               mk_app(mk_const(name{"List","cons"},{v}),c,mk_app(g,x),mk_app(map,xs)));
+        }
+        if (added.count(name{"List","foldl"})) {
+            expr g = var(mk_pi(name(),c,mk_pi(name(),a,c))), init = var(c);
+            expr fold = mk_app(mk_const(name{"List","foldl"},{v,u}),c,a,g);
+            eq(mk_app(fold,init,nil),init);
+            eq(mk_app(fold,init,mk_app(cons,xs)),mk_app(fold,mk_app(g,init,x),xs));
+        }
+    }
+    if (added.count(name{"Nat","add"})) {
+        expr i = var(nat_ty);
+        eq(mk_app(mk_const(name{"Nat","add"}),i,zero),i);
+    }
+    if (added.count(name{"Nat","rec"})) {
+        expr motive = var(mk_pi(name(),nat_ty,mk_sort(u)));
+        expr base = var(mk_app(motive,zero)), i = var(nat_ty);
+        expr step = var(mk_pi(name(),nat_ty,mk_pi(name(),mk_app(motive,mk_bvar(0)),
+                          mk_app(motive,mk_app(succ,mk_bvar(1))))));
+        expr rec = mk_app(mk_const(name{"Nat","rec"},{u}),motive,base,step);
+        eq(mk_app(rec,zero),base);
+        eq(mk_app(rec,mk_app(succ,i)),mk_app(step,i,mk_app(rec,i)));
     }
     if (added.count(name{"Bool","casesOn"})) {
         expr cases = mk_const(name{"Bool","casesOn"},{u});
@@ -693,7 +738,7 @@ public:
     }
     static constexpr int busy = -2;
     int query(environment const & env, expr const & e, char const * path, bool trace,
-              expr const * rhs, local_ctx const * ctx) {
+              expr const * rhs, local_ctx const * ctx, b_obj_arg spines) {
         std::unique_lock<std::mutex> guard(lock, std::try_to_lock);
         if (!guard) return busy;
         using namespace std::chrono;
@@ -709,7 +754,7 @@ public:
         if (refusedBefore(env,e) || (rhs && refusedBefore(env,*rhs)))
             throw refused{blocked.front().get_name()};
         audit a(env,audited,ctx);
-        a.check(e,rhs);
+        a.check(e,rhs,spines);
         if (rhs) check_equations(env,a.added);
         // Switch only at a session boundary or monotonically as the
         // source closure grows. A compact request must never go to SSA.
@@ -789,7 +834,8 @@ void before_region_free() {
 }
 
 static int reduce(environment const & env, expr const & term, char const * path, bool trace,
-                  expr const * rhs = nullptr, local_ctx const * ctx = nullptr) {
+                  expr const * rhs = nullptr, local_ctx const * ctx = nullptr,
+                  b_obj_arg spines = nullptr) {
 #if defined(__linux__) && defined(__x86_64__)
     try {
         // Prefer warm slots. Sequential clients start just one process per protocol.
@@ -797,7 +843,7 @@ static int reduce(environment const & env, expr const & term, char const * path,
         auto until = steady_clock::now() + seconds(2);
         for (;;) {
             for (auto & w : resident(rhs != nullptr)) {
-                int answer = w.query(env,term,path,trace,rhs,ctx);
+                int answer = w.query(env,term,path,trace,rhs,ctx,spines);
                 if (answer != worker::busy) return answer;
             }
             // Avoid a burst of large kernel reductions on saturation, but never
