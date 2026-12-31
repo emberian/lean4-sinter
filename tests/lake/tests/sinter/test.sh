@@ -152,6 +152,40 @@ WORKER
   test_run build separate
   test_exp "$(grep -c '^compile-mod ' calls)" -eq 3
   test_cmd_out linked "$exe"
+
+  # The launcher resolves the plugin beside the real worker. Only an explicit
+  # unsupported result is reusable, even when ordinary errors share its status.
+  mkdir bin
+  cat > bin/worker <<'WORKER'
+#!/usr/bin/env bash
+[[ $1 == compile-ir ]] || exit 2
+exec "$(dirname "$(realpath "$0")")/sinter-ir-plugin" "$@"
+WORKER
+  cat > bin/sinter-ir-plugin <<'PLUGIN'
+#!/usr/bin/env bash
+echo "$*" >> plugins
+[[ -e transient ]] || echo SINTER_UNSUPPORTED_PLUGIN_V1
+exit 1
+PLUGIN
+  chmod +x bin/*
+  ln -s bin/worker launcher
+  export LEAN_SINTER_WORKER="$PWD/launcher"
+  touch transient
+  test_run build +Lib.Base:dynlib
+  rm transient
+  test_run build +Lib.Base:dynlib
+  test_exp "$(wc -l < plugins)" -eq 2
+  test_run build +Lib.Base:dynlib
+  test_exp "$(wc -l < plugins)" -eq 2
+  sed_i 's/x 3/x 4/' Lib/Base.lean
+  test_run build +Lib.Base:dynlib
+  test_exp "$(wc -l < plugins)" -eq 3
+  echo '# replaced plugin' >> bin/sinter-ir-plugin
+  test_run build +Lib.Base:dynlib
+  test_exp "$(wc -l < plugins)" -eq 4
+  echo '# replaced launcher' >> bin/worker
+  test_run build +Lib.Base:dynlib
+  test_exp "$(wc -l < plugins)" -eq 5
 )
 fi
 

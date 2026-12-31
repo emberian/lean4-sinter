@@ -115,7 +115,7 @@ private def LeanExe.linkSinterMods (self : LeanExe) (worker : FilePath)
     return false
   return true
 
-private def LeanExe.trySinter (self : LeanExe) (worker : FilePath)
+private def LeanExe.trySinter (self : LeanExe) (worker : FilePath) (workerJob : Job Hash)
     (mods : Array Module) (inputs libs : Array FilePath) : JobM (Option FilePath) := do
   let some ffiArgs ← self.sinterLinkArgs libs | return none
   addPureTrace ffiArgs "Sinter shared libraries"
@@ -124,7 +124,7 @@ private def LeanExe.trySinter (self : LeanExe) (worker : FilePath)
   -- Both paths consume the same ordered inputs. Keep a successful fallback
   -- cached until an input, policy or worker changes.
   addPureTrace "sinterc compile-mod + link-mods or compile-olean --allow-partial --exe"
-  let some hash ← (← sinterWorkerHash worker).waitUnlessCanceled? | return none
+  let some hash ← workerJob.waitUnlessCanceled? | return none
   addTrace (.ofHash hash worker.toString)
   -- The module system can change a private definition without changing
   -- the public olean. Sinter reads both companions when they are present.
@@ -173,6 +173,8 @@ def LeanExe.recBuildExe (self : LeanExe) : FetchM (Job FilePath) :=
   let rootJob ← root.olean.fetch
   let imports ← (← root.transImports.fetch).await
   if imports.any (fun mod => !mod.lib.moreLinkObjs.isEmpty) then return ← self.buildWithLeanc
+  -- Hash the compiler while Lean elaborates the imports and entry module.
+  let workerJob ← sinterWorkerHash worker
   let libs := (imports.push root).foldl (·.insert ·.lib) OrdHashSet.empty |>.toArray
   let mut shared := #[]
   for lib in libs do
@@ -190,7 +192,7 @@ def LeanExe.recBuildExe (self : LeanExe) : FetchM (Job FilePath) :=
   externalJob.bindM (sync := true) fun externs =>
   (Job.collectArray (jobs.push rootJob) "oleans").bindM fun inputs => do
     let libs := dynlibs.map (·.path) ++ externs
-    if let some file ← self.trySinter worker (imports.push root) inputs libs then
+    if let some file ← self.trySinter worker workerJob (imports.push root) inputs libs then
       return .ofTask <| .pure <| .ok file {trace := ← getTrace}
     newTrace
     self.buildWithLeanc

@@ -1697,6 +1697,7 @@ public def Module.linkInfoNoExportFacetConfig : ModuleFacetConfig linkInfoNoExpo
   mkFacetJobConfig (buildable := false) <| recComputeModuleLinkInfo (shouldExport := false)
 
 private def Module.trySinterDynlib (mod : Module) (worker : FilePath)
+    (workerJob : Job Hash) (plugin? : Option (FilePath × Job Hash))
     (arts : ModuleOutputArtifacts) (deps : Array Dynlib) : JobM (Option Dynlib) := do
   let abi ← match arts.c? with
     | some art => pure art
@@ -1708,11 +1709,15 @@ private def Module.trySinterDynlib (mod : Module) (worker : FilePath)
     else pure #[arts.olean]
   let root ← getLeanSysroot
   let runtime := root / "providers" / "sinter_plugin.o"
-  let .ok hash ← (computeFileHash worker).toBaseIO | return none
+  let some hash ← workerJob.waitUnlessCanceled? | return none
   addLeanTrace
   addPlatformTrace
-  addPureTrace ("sinterc compile-ir --plugin", mod.dynlibName)
+  let pkgPrefix := mkPackageSymbolPrefix mod.pkg.id?
+  addPureTrace ("sinterc compile-ir --plugin", mod.dynlibName, pkgPrefix)
   addTrace (.ofHash hash worker.toString)
+  if let some (plugin, job) := plugin? then
+    let some hash ← job.waitUnlessCanceled? | return none
+    addTrace (.ofHash hash plugin.toString)
   if ← runtime.pathExists then addTrace (← fetchFileTrace runtime)
   addTrace abi.trace
   for input in inputs do addTrace input.trace
@@ -1723,13 +1728,23 @@ private def Module.trySinterDynlib (mod : Module) (worker : FilePath)
     setTrace (← fetchFileTrace file)
     return some lib
   if ← getNoBuild then return none
+  -- A refusal selects the ordinary linker, which still checks its own trace.
+  let refusal := file.addExtension "sinter-refused"
+  let key := (← getTrace).hash
+  if (← Hash.load? refusal) == some key then
+    logVerbose s!"{mod.name}: unsupported module IR or ABI unchanged, falling back to leanc"
+    return none
   IO.FS.withTempDir fun dir => do
     let tmp := dir / "plugin.so"
-    let args := #["compile-ir", "--plugin", mod.dynlibName, mkPackageSymbolPrefix mod.pkg.id?,
+    let args := #["compile-ir", "--plugin", mod.dynlibName, pkgPrefix,
       "--sysroot", root.toString, "--abi", abi.path.toString, "-o", tmp.toString] ++
       inputs.map (·.path.toString)
     let result ← (IO.Process.output {cmd := worker.toString, args}).toBaseIO
     unless (result.toOption.any (·.exitCode == 0)) && (← tmp.pathExists) do
+      if let .ok out := result then
+        -- Cache only the plugin's explicit, deterministic response.
+        if out.exitCode == 1 && out.stdout == "SINTER_UNSUPPORTED_PLUGIN_V1\n" then
+          discard <| (IO.FS.writeFile refusal key.toString).toBaseIO
       let msg := match result with
         | .ok out => s!"exit {out.exitCode} {out.stderr.trimAscii}"
         | .error e => toString e
@@ -1755,11 +1770,18 @@ def Module.recBuildDynlib (mod : Module) : FetchM (Job Dynlib) :=
     buildLeanSharedLib mod.dynlibName mod.dynlibFile objJobs libJobs
       mod.weakLinkArgs mod.linkArgs (plugin := true)
   let some worker ← mod.sinterWorker? | return ← fallback
+  let workerJob ← sinterWorkerHash worker
+  -- The Linux launcher execs the plugin beside its resolved executable.
+  let .ok resolved ← (IO.FS.realPath worker).toBaseIO | return ← fallback
+  let plugin := resolved.withFileName "sinter-ir-plugin"
+  let plugin? ← if ← plugin.pathExists then
+      pure (some (plugin, ← sinterWorkerHash plugin))
+    else pure none
   let irJob ← mod.irArts.fetch
   let depsJob := Job.collectArray libJobs "linkLibs"
   irJob.bindM (sync := true) fun arts =>
   depsJob.bindM fun deps => do
-    if let some lib ← mod.trySinterDynlib worker arts deps then
+    if let some lib ← mod.trySinterDynlib worker workerJob plugin? arts deps then
       return .ofTask <| .pure <| .ok lib {trace := ← getTrace}
     newTrace
     fallback
