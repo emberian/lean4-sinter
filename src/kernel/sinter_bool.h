@@ -475,12 +475,8 @@ class quotation {
 public:
     declarations added;
     slab exprs;
-    quotation(environment const & e, declarations const & prev, size_t closure_size, bool pair):
-        env(e), sent(prev),
-        // Full telescopes retain the layouts needed by lazy SSA. Only
-        // the compact format drops the types and keeps every argument.
-        compact(!pair && closure_size > 2048),
-        exact(pair), checker(e) {}
+    quotation(environment const & e, declarations const & prev, bool use_compact, bool pair):
+        env(e), sent(prev), compact(!pair && use_compact), exact(pair), checker(e) {}
     // The path is used only to decline subsequent probes. A negative
     // entry can never supply a Bool or populate the kernel WHNF cache.
     std::vector<constant_info> refusalPath() const {
@@ -758,7 +754,17 @@ public:
         if (rhs) check_equations(env,a.added);
         // Switch only at a session boundary or monotonically as the
         // source closure grows. A compact request must never go to SSA.
-        quotation q(env,sent,audited.size()+a.added.size(),rhs != nullptr);
+        // Keep full telescopes for demand compilation. Large closures
+        // containing a graph-only primitive still benefit from erasing
+        // types here. Audit covers more edges than executable quotation,
+        // so this is a conservative dispatch hint only.
+        size_t closure_size = audited.size() + a.added.size();
+        auto has = [&](name const & n) { return audited.count(n) || a.added.count(n); };
+        bool compact = closure_size > 16384 || (closure_size > 2048 &&
+            (has(name{"System","Platform","getNumBits"}) || has(name("panicCore")) ||
+             has(name("panic")) || has(name("panicWithPos")) ||
+             has(name("panicWithPosWithDecl")) || has(name("lcUnreachable"))));
+        quotation q(env,sent,compact,rhs != nullptr);
         std::string rq;
         try {
             rq = q.encode(e,rhs);
