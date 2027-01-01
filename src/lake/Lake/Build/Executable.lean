@@ -39,10 +39,49 @@ private def sinterWorker? : FetchM (Option FilePath) := do
   if worker.isAbsolute && (← worker.pathExists) then return some worker
   return none
 
+private structure SinterPlanner where
+  path : FilePath
+  binary : Job Hash
+  modules : Job Hash
+
+private def sinterPlanner? (worker : FilePath) : FetchM (Option SinterPlanner) := do
+  if (← IO.getEnv "LAKE_SINTER_PLANNER") == some "off" then return none
+  let providers := (← getLeanSysroot) / "providers"
+  let bundled := providers / "bin" / "sinterc"
+  let planner := providers / "bin" / "sinter-optimize"
+  let identity := providers / "planner.sha256"
+  unless (← planner.pathExists) && (← identity.pathExists) && (← bundled.pathExists) do return none
+  unless (← IO.FS.realPath worker) == (← IO.FS.realPath bundled) do return none
+  return some ⟨planner, ← sinterWorkerHash planner, ← sinterWorkerHash identity⟩
+
+private def sinterJobs : IO Nat := do
+  let threads := (← IO.getEnv "LEAN_NUM_THREADS").bind String.toNat?
+  return max 1 (threads.getD (System.Platform.Internal.getHardwareConcurrency ()).toNat)
+
+private def LeanExe.planSinter (self : LeanExe) (planner worker : FilePath)
+    (inputs : Array FilePath) (output : FilePath) (ffiArgs : Array String) : JobM Bool := do
+  let app := self.root.name.toString
+  if app.toName != self.root.name || inputs.any (·.toString.contains '\n') then return false
+  let manifest := output.addExtension "inputs"
+  IO.FS.writeFile manifest (String.join (inputs.toList.map (fun p => p.toString ++ "\n")))
+  let args := #["--lake-inputs", manifest.toString, app, "--entry", "main", "--explore",
+    "--require-change", "--brief", "--allow-partial", "--sinterc", worker.toString,
+    "--jobs", toString (← sinterJobs), "-o", output.toString] ++ ffiArgs
+  let env := #[("LEAN_PATH", some (← getLeanPath).toString),
+    ("LEAN_SYSROOT", some (← getLeanSysroot).toString)]
+  let result ← (IO.Process.output {cmd := planner.toString, args, env}).toBaseIO
+  match result with
+  | .ok out =>
+    if out.exitCode == 0 && (← output.pathExists) then
+      logVerbose s!"sinter-optimize selected sinterOptimized for {app}.main: {out.stdout.trimAscii}"
+      return true
+    logVerbose s!"sinter-optimize declined {app}.main: {out.stderr.trimAscii}"
+  | .error e => logVerbose s!"sinter-optimize unavailable: {e}"
+  return false
+
 private def runSinter (worker libDir : FilePath) (hash : Hash) (inputs : Array FilePath)
     (output : FilePath) (ffiArgs : Array String) : IO Unit := do
-  let threads := (← IO.getEnv "LEAN_NUM_THREADS").bind String.toNat?
-  let jobs := max 1 (threads.getD (System.Platform.Internal.getHardwareConcurrency ()).toNat)
+  let jobs ← sinterJobs
   let compile := fun (manifest : FilePath) => do
     let args := #["compile-olean", "--lib-list", manifest.toString] ++ inputs.map toString ++
       #["--allow-partial", "--jobs", toString jobs, "--exe", "-o", output.toString] ++ ffiArgs
@@ -116,13 +155,19 @@ private def LeanExe.linkSinterMods (self : LeanExe) (worker : FilePath) (hash : 
   return true
 
 private def LeanExe.trySinter (self : LeanExe) (worker : FilePath) (workerJob : Job Hash)
+    (planner : Option SinterPlanner)
     (mods : Array Module) (inputs libs : Array FilePath) : JobM (Option FilePath) := do
   let some ffiArgs ← self.sinterLinkArgs libs | return none
   addPureTrace ffiArgs "Sinter shared libraries"
   addLeanTrace
   addPlatformTrace
-  -- Both paths consume the same ordered inputs. Keep a successful fallback
-  -- cached until an input, policy or worker changes.
+  -- Share provider hashes across targets without writing into the toolchain.
+  if let some plan := planner then
+    let some binary ← plan.binary.waitUnlessCanceled? | return none
+    let some modules ← plan.modules.waitUnlessCanceled? | return none
+    addTrace (.ofHash binary plan.path.toString)
+    addTrace (.ofHash modules "Sinter planner modules")
+    addPureTrace "sinter-optimize --explore --require-change"
   addPureTrace "sinterc compile-mod + link-mods or compile-olean --allow-partial --exe"
   let some hash ← workerJob.waitUnlessCanceled? | return none
   addTrace (.ofHash hash worker.toString)
@@ -140,25 +185,31 @@ private def LeanExe.trySinter (self : LeanExe) (worker : FilePath) (workerJob : 
   if ← getNoBuild then return none
   -- Keep a previous leanc output and its trace intact on compiler refusal.
   IO.FS.withTempDir fun dir => do
+    let planned := dir / "planned"
     let linked := dir / "linked"
     let whole := dir / "whole"
+    let selected ← match planner with
+      | some plan => self.planSinter plan.path worker inputs planned ffiArgs
+      | none => pure false
     -- link-mods has a static x86-64 process ABI and no external libraries.
-    let separate ← if ffiArgs == #["--allow-ffi"] then
+    let separate ← if !selected && ffiArgs == #["--allow-ffi"] then
         self.linkSinterMods worker hash mods linked
       else pure false
-    unless separate do
+    unless selected || separate do
       let libDir ← getLeanLibDir
       if let .error e ← (runSinter worker libDir hash inputs whole ffiArgs).toBaseIO then
         logVerbose s!"{self.name}: {e}, falling back to leanc"
         return none
     let art ← buildArtifactUnlessUpToDate self.file (ext := FilePath.exeExtension)
         (exe := true) (restore := true) do
-      if separate then
+      if selected then
+        logVerbose s!"{worker} verified planned executable -o {self.file}"
+      else if separate then
         logVerbose s!"{worker} link-mods ({mods.size} modules) --entry main -o {self.file}"
       else
         logVerbose s!"{worker} compile-olean ({inputs.size} modules) --exe -o {self.file}"
       createParentDirs self.file
-      copyFile (if separate then linked else whole) self.file
+      copyFile (if selected then planned else if separate then linked else whole) self.file
       let rx := {read := true, execution := true : IO.AccessRight}
       IO.setAccessRights self.file ⟨{rx with write := true}, rx, rx⟩
     return some art.path
@@ -175,6 +226,7 @@ def LeanExe.recBuildExe (self : LeanExe) : FetchM (Job FilePath) :=
   if imports.any (fun mod => !mod.lib.moreLinkObjs.isEmpty) then return ← self.buildWithLeanc
   -- Hash the compiler while Lean elaborates the imports and entry module.
   let workerJob ← sinterWorkerHash worker
+  let planner ← sinterPlanner? worker
   let libs := (imports.push root).foldl (·.insert ·.lib) OrdHashSet.empty |>.toArray
   let mut shared := #[]
   for lib in libs do
@@ -192,7 +244,7 @@ def LeanExe.recBuildExe (self : LeanExe) : FetchM (Job FilePath) :=
   externalJob.bindM (sync := true) fun externs =>
   (Job.collectArray (jobs.push rootJob) "oleans").bindM fun inputs => do
     let libs := dynlibs.map (·.path) ++ externs
-    if let some file ← self.trySinter worker workerJob (imports.push root) inputs libs then
+    if let some file ← self.trySinter worker workerJob planner (imports.push root) inputs libs then
       return .ofTask <| .pure <| .ok file {trace := ← getTrace}
     newTrace
     self.buildWithLeanc
