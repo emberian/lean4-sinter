@@ -109,7 +109,9 @@ struct replace_skip_none {
 
 extern "C" object * lean_expr_mk_app(obj_arg f, obj_arg a);
 
-template<typename F, typename S>
+// With `ByOffset = false`, `f` and `skip` always see offset 0, and a subterm occurring below
+// different numbers of binders is visited once.
+template<typename F, typename S, bool ByOffset = true>
 class replace_rec_fn {
     // Each returned child is kept alive by the caller until its parent
     // contains that exact child. Unchanged parents retain their original
@@ -164,13 +166,13 @@ class replace_rec_fn {
             }
             case expr_kind::Pi: case expr_kind::Lambda: {
                 expr new_d = apply(binding_domain(e), offset);
-                expr new_b = apply(binding_body(e), offset+1);
+                expr new_b = apply(binding_body(e), offset+ByOffset);
                 return save_result(e, offset, update_binding(e, new_d, new_b), shared);
             }
             case expr_kind::Let: {
                 expr new_t = apply(let_type(e), offset);
                 expr new_v = apply(let_value(e), offset);
-                expr new_b = apply(let_body(e), offset+1);
+                expr new_b = apply(let_body(e), offset+ByOffset);
                 return save_result(e, offset, update_let(e, new_t, new_v, new_b), shared);
             }
             }
@@ -192,6 +194,12 @@ public:
 template<typename F, typename S = replace_skip_none>
 expr replace_tpl(expr const & e, F const & f, bool use_cache = true, S const & skip = S()) {
     return replace_rec_fn<F, S>::run(e, f, skip, use_cache);
+}
+
+/** \brief `replace_tpl` for an `f` and `skip` that do not depend on the offset, which is always passed as 0. */
+template<typename F, typename S = replace_skip_none>
+expr replace_no_offset_tpl(expr const & e, F const & f, S const & skip = S()) {
+    return replace_rec_fn<F, S, false>::run(e, f, skip, true);
 }
 
 /**

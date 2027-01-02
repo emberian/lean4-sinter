@@ -17,25 +17,50 @@ import Init.Omega
 namespace Lean.Compiler.LCNF
 namespace Specialize
 
-public abbrev Cache := SMap Expr Name
-
 public structure CacheEntry where
   key : Expr
   declName : Name
   deriving Inhabited
 
-public def addEntry (cache : Cache) (e : CacheEntry) : Cache :=
-  cache.insert e.key e.declName
+/--
+Specializations by key. Most imported modules export keys that others export as well, and comparing
+two such keys walks both, as modules do not share terms. So imported entries are only indexed by the
+hash of their key, and that only once a specialization is looked up: many files compile no code.
+-/
+structure SpecCache where
+  /-- Imported entries by key hash, those of later modules first. -/
+  imported : Thunk (Std.HashMap UInt64 (List CacheEntry)) := .pure {}
+  current  : PHashMap Expr Name := {}
 
-builtin_initialize specCacheExt : SimplePersistentEnvExtension CacheEntry Cache ←
+instance : Inhabited SpecCache := ⟨{}⟩
+
+namespace SpecCache
+
+def addEntry (cache : SpecCache) (e : CacheEntry) : SpecCache :=
+  { cache with current := cache.current.insert e.key e.declName }
+
+def ofImported (es : Array (Array CacheEntry)) : SpecCache where
+  imported := .mk fun _ =>
+    let size := es.foldl (fun n es => n + es.size) 0
+    es.foldl (init := .emptyWithCapacity size) fun m es =>
+      es.foldl (init := m) fun m e => m.insert e.key.hash (e :: m.getD e.key.hash [])
+
+def find? (cache : SpecCache) (key : Expr) : Option Name :=
+  match cache.current.find? key with
+  | some declName => some declName
+  | none => (cache.imported.get.getD key.hash []).find? (·.key == key) |>.map (·.declName)
+
+end SpecCache
+
+builtin_initialize specCacheExt : SimplePersistentEnvExtension CacheEntry SpecCache ←
   registerSimplePersistentEnvExtension {
-    addEntryFn    := addEntry
-    addImportedFn := fun es => (mkStateFromImportedEntries addEntry {} es).switch
+    addEntryFn    := SpecCache.addEntry
+    addImportedFn := SpecCache.ofImported
     exportEntriesFnEx? := some fun _ _ entries =>
       { exported := #[], server := #[], «private» := entries.toArray }
     asyncMode     := .sync
     replay?       := some <| SimplePersistentEnvExtension.replayOfFilter
-      (!·.contains ·.key) addEntry
+      (fun cache e => (cache.find? e.key).isNone) SpecCache.addEntry
   }
 
 public def cacheSpec (key : Expr) (declName : Name) : CoreM Unit :=

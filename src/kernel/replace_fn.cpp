@@ -91,17 +91,10 @@ extern "C" object * lean_level_instantiate_params(obj_arg u, obj_arg ps, obj_arg
    inlined, so that the traversal and the result are the same as with `Expr.replace`. Levels are
    instantiated by `Level.instantiateParams`. */
 class instantiate_level_params_fn {
-    replace_cache m_cache;
     b_obj_arg m_ps;
     b_obj_arg m_us;
 
-    expr save_result(expr const & e, expr const & r, bool shared) {
-        if (shared)
-            m_cache.insert(e.raw(), 0, r);
-        return r;
-    }
-
-    level instantiate(level const & l) {
+    level instantiate(level const & l) const {
         // `Level.instantiateParams` returns a level without parameters unchanged and replaces a
         // parameter by its `getParamSubst` value, so only the remaining levels need the call
         if (!has_param(l))
@@ -124,68 +117,27 @@ class instantiate_level_params_fn {
 
     // Keep the level buffer out of the recursive traversal's stack frame.
     __attribute__((noinline))
-    expr instantiate_const(expr const & e) {
+    expr instantiate_const(expr const & e) const {
         buffer<level> new_ls;
         bool same = true;
         for (level const & l : const_levels(e)) {
-            level new_l = instantiate(l);
-            same = same && is_eqp(new_l, l);
-            new_ls.push_back(new_l);
+            new_ls.push_back(instantiate(l));
+            same = same && is_eqp(new_ls.back(), l);
         }
         return same ? e : mk_constant(const_name(e), levels(new_ls));
     }
 
-    expr apply(expr const & e) {
-        // cheaper than consulting the cache
-        if (!has_param_univ(e))
-            return e;
-
-        bool shared = false;
-        if (is_shared(e)) {
-            if (lean_object * r = m_cache.find(e.raw()))
-                return expr(r, true);
-            shared = true;
-        }
-
-        switch (e.kind()) {
-        case expr_kind::Const:
-            return save_result(e, instantiate_const(e), shared);
-        case expr_kind::Sort: {
-            level new_l = instantiate(sort_level(e));
-            return save_result(e, is_eqp(new_l, sort_level(e)) ? e : mk_sort(new_l), shared);
-        }
-        case expr_kind::BVar: case expr_kind::Lit:
-        case expr_kind::MVar: case expr_kind::FVar:
-            return save_result(e, e, shared);
-        case expr_kind::MData: {
-            expr new_e = apply(mdata_expr(e));
-            return save_result(e, update_mdata(e, new_e), shared);
-        }
-        case expr_kind::Proj: {
-            expr new_e = apply(proj_expr(e));
-            return save_result(e, update_proj(e, new_e), shared);
-        }
-        case expr_kind::App: {
-            expr new_f = apply(app_fn(e));
-            expr new_a = apply(app_arg(e));
-            return save_result(e, update_app(e, new_f, new_a), shared);
-        }
-        case expr_kind::Pi: case expr_kind::Lambda: {
-            expr new_d = apply(binding_domain(e));
-            expr new_b = apply(binding_body(e));
-            return save_result(e, update_binding(e, new_d, new_b), shared);
-        }
-        case expr_kind::Let: {
-            expr new_t = apply(let_type(e));
-            expr new_v = apply(let_value(e));
-            expr new_b = apply(let_body(e));
-            return save_result(e, update_let(e, new_t, new_v, new_b), shared);
-        }}
-        lean_unreachable();
-    }
 public:
     instantiate_level_params_fn(b_obj_arg ps, b_obj_arg us):m_ps(ps), m_us(us) {}
-    expr operator()(expr const & e) { return apply(e); }
+    expr operator()(expr const & e) const {
+        return replace_no_offset_tpl(e, [this](expr const & e, unsigned) -> optional<expr> {
+                if (is_constant(e))
+                    return some_expr(instantiate_const(e));
+                if (is_sort(e))
+                    return some_expr(update_sort(e, instantiate(sort_level(e))));
+                return none_expr();
+            }, [](expr const & e, unsigned) { return !has_param_univ(e); });
+    }
 };
 
 /* instantiateLevelParamsImpl (e : @& Expr) (paramNames : @& List Name) (lvls : @& List Level) : Expr */

@@ -46,7 +46,14 @@ public:
     level_kind kind() const {
       return lean_is_scalar(raw()) ? level_kind::Zero : static_cast<level_kind>(lean_ptr_tag(raw()));
     }
-    unsigned hash() const;
+    /** \brief The cached `Level.Data`: the hash in the lower half, then `hasMVar`, `hasParam`, and the
+        depth from bit 40 on. `Level.zero` is a scalar, so its value is repeated here. */
+    uint64_t data() const {
+        if (lean_is_scalar(raw()))
+            return 2221;
+        return lean_ctor_get_uint64(raw(), lean_ctor_num_objs(raw()) * sizeof(void *));
+    }
+    unsigned hash() const { return static_cast<unsigned>(data()); }
 
     level & operator=(level const & other) { object_ref::operator=(other); return *this; }
     level & operator=(level && other) noexcept { object_ref::operator=(std::move(other)); return *this; }
@@ -109,7 +116,7 @@ inline bool is_max(level const & l)    { return l.is_max(); }
 inline bool is_imax(level const & l)   { return l.is_imax(); }
 bool is_one(level const & l);
 
-unsigned get_depth(level const & l);
+inline unsigned get_depth(level const & l) { return static_cast<unsigned>(l.data() >> 40); }
 
 /** \brief Return true iff \c l is an explicit level.
     We say a level l is explicit iff
@@ -117,9 +124,9 @@ unsigned get_depth(level const & l);
     2) l = succ(l') and l' is explicit */
 bool is_explicit(level const & l);
 /** \brief Return true iff \c l contains placeholder (aka meta parameters). */
-bool has_mvar(level const & l);
+inline bool has_mvar(level const & l) { return (l.data() >> 32) & 1; }
 /** \brief Return true iff \c l contains parameters */
-bool has_param(level const & l);
+inline bool has_param(level const & l) { return (l.data() >> 33) & 1; }
 
 /** \brief Return a new level expression based on <tt>l == succ(arg)</tt>, where \c arg is replaced with
     \c new_arg.

@@ -289,6 +289,15 @@ def findEntryAux : ImportedTree α → Array Name → Nat → Option (α × Nat)
 termination_by _ _ i => i
 decreasing_by all_goals omega
 
+/--
+Finds the value for `n` together with the index of the first module declaring it, starting at the
+root `t`. The native implementation (`src/library/const_trie.cpp`) does not build the path.
+-/
+@[extern "lean_const_trie_find_entry"]
+def findEntry? (t : ImportedTree α) (n : Name) : Option (α × Nat) :=
+  let path := prefixesOf n
+  t.findEntryAux path path.size
+
 end ImportedTree
 
 namespace ImportedConsts
@@ -304,8 +313,7 @@ public def withCache (t : ImportedConsts α) : BaseIO (ImportedConsts α) := do
 
 /-- Finds the value for `n` together with the index of the first module declaring it. -/
 public def findEntry? (t : ImportedConsts α) (n : Name) : Option (α × Nat) :=
-  let path := prefixesOf n
-  t.tree.findEntryAux path path.size
+  t.tree.findEntry? n
 
 @[export lean_imported_extra_consts_find_entry_core]
 def findExtraEntryCore (t : ImportedConsts Unit) (n : Name) : Option (Unit × Nat) :=
@@ -503,8 +511,13 @@ theorem maxSize_lt {g cands : Array (Nat × ConstTrie α)} (hne : 0 < g.size)
     simp only [List.mem_cons, List.foldr_cons, forall_eq_or_imp] at *
     have := ih hb.2; have := hb.1; omega
 
-def collectDupsAux (covered : Array UInt64) (key : Name)
-    (cands : Array (Nat × ConstTrie α)) (acc : Array (Duplicate α)) : Array (Duplicate α) :=
+/--
+Collects the duplicates at and below `key`, the common prefix of `cands`. Implemented in
+`src/library/const_trie.cpp`, where the children need not be boxed to be sorted.
+-/
+@[extern "lean_const_trie_collect_dups"]
+def collectDupsAux (covered : @& Array UInt64) (key : Name)
+    (cands : @& Array (Nat × ConstTrie α)) (acc : Array (Duplicate α)) : Array (Duplicate α) :=
     Id.run do
   -- Modules jointly covered by one direct import (a common mask bit) are pairwise
   -- conflict-checked already; nothing below this prefix needs visiting.
@@ -536,6 +549,11 @@ public def collectDuplicates (trees : Array (Nat × ConstTrie α))
   if trees.size < 2 then #[]
   else collectDupsAux covered .anonymous trees #[]
 
+/--
+The merged tree of `cands`, the nodes of several modules for `key`. Implemented in
+`src/library/const_trie.cpp`: a node that is never expanded costs one array of its candidates.
+-/
+@[extern "lean_const_trie_merge_lazy"]
 def mergeLazy (resolve : Array (α × Nat) → Option (α × Nat)) (key : Name)
     (cands : Array (Nat × ConstTrie α)) : ImportedTree α :=
   if cands.size == 1 then

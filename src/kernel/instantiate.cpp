@@ -201,7 +201,7 @@ static expr instantiate_const_lparams(expr const & e, names const & lps, levels 
 }
 
 static expr instantiate_lparams_core(expr const & e, names const & lps, levels const & ls) {
-    return replace_tpl(e, [&](expr const & e, unsigned) -> optional<expr> {
+    return replace_no_offset_tpl(e, [&](expr const & e, unsigned) -> optional<expr> {
             if (is_constant(e)) {
                 return some_expr(instantiate_const_lparams(e, lps, ls));
             } else if (is_sort(e)) {
@@ -209,7 +209,7 @@ static expr instantiate_lparams_core(expr const & e, names const & lps, levels c
             } else {
                 return none_expr();
             }
-        }, true, [](expr const & e, unsigned) { return !has_param_univ(e); });
+        }, [](expr const & e, unsigned) { return !has_param_univ(e); });
 }
 
 // Direct mapped. Every checker instantiates the same library signatures, values and

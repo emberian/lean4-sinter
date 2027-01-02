@@ -2306,45 +2306,52 @@ def mkExtNameMap (startingAt : Nat) : IO (Std.HashMap Name Nat) := do
     result := result.insert descr.name i
   return result
 
-private def setImportedEntries (states : Array EnvExtensionState) (mods : Array ModuleData)
-    (startingAt : Nat := 0) : IO (Array EnvExtensionState) := do
+/--
+For each extension in `exts`, which must be distinct, its entries by module index; `entries` holds
+those of each module. Modules without entries for an extension get `#[]`, and so does an extension
+without any entries.
+-/
+@[extern "lean_group_module_entries"]
+private def groupModuleEntries (exts : @& Array Name)
+    (entries : @& Array (Array (Name × Array EnvExtensionEntry))) :
+    Array (Array (Array EnvExtensionEntry)) := Id.run do
+  let mut result := exts.map fun _ => #[]
+  let idxs := Std.HashMap.ofList exts.zipIdx.toList
+  for h : modIdx in *...entries.size do
+    for (extName, es) in entries[modIdx] do
+      if let some i := idxs[extName]? then
+        result := result.modify i fun g =>
+          (if g.isEmpty then .replicate entries.size #[] else g).set! modIdx es
+  return result
+
+/--
+Sets `importedEntries` of the extensions starting at index `startingAt` to the entries in `mods`. For
+extensions without entries it is `noEntries`.
+-/
+private def setImportedEntriesCore (states : Array EnvExtensionState) (mods : Array ModuleData)
+    (startingAt : Nat) (noEntries : Array (Array EnvExtensionEntry)) :
+    IO (Array EnvExtensionState) := do
+  let extDescrs := (← persistentEnvExtensionsRef.get)[startingAt...*].toArray
+  let groups := groupModuleEntries (extDescrs.map (·.name)) (mods.map (·.entries))
   let mut states := states
-  let extDescrs ← persistentEnvExtensionsRef.get
-  /- For extensions starting at `startingAt`, ensure their `importedEntries` array have size `mods.size`. -/
-  for extDescr in extDescrs[startingAt...*] do
+  for extDescr in extDescrs, importedEntries in groups do
+    let importedEntries := if importedEntries.isEmpty then noEntries else importedEntries
     -- safety: as in `modifyState`
     states := unsafe extDescr.toEnvExtension.modifyStateImpl states fun s =>
-      { s with importedEntries := .replicate mods.size #[] }
-  /- For each module `mod`, and `mod.entries`, if the extension name is one of the extensions after `startingAt`, set `entries` -/
-  let extNameIdx ← mkExtNameMap startingAt
-  for h : modIdx in *...mods.size do
-    let mod := mods[modIdx]
-    for (extName, entries) in mod.entries do
-      if let some entryIdx := extNameIdx[extName]? then
-        -- safety: as in `modifyState`
-        states := unsafe extDescrs[entryIdx]!.toEnvExtension.modifyStateImpl states fun s =>
-          { s with importedEntries := s.importedEntries.set! modIdx entries }
+      { s with importedEntries }
   return states
+
+private def setImportedEntries (states : Array EnvExtensionState) (mods : Array ModuleData)
+    (startingAt : Nat := 0) : IO (Array EnvExtensionState) :=
+  setImportedEntriesCore states mods startingAt (.replicate mods.size #[])
 
 /--
 Variant of `setImportedEntries` for `irBaseExts` that leaves `importedEntries` empty for extensions
 without entries in `mods`, which `getModuleIREntries` accounts for.
 -/
 private def setImportedIREntries (states : Array EnvExtensionState) (mods : Array ModuleData) :
-    IO (Array EnvExtensionState) := do
-  let mut states := states
-  let extDescrs ← persistentEnvExtensionsRef.get
-  let extNameIdx ← mkExtNameMap 0
-  for h : modIdx in *...mods.size do
-    let mod := mods[modIdx]
-    for (extName, entries) in mod.entries do
-      if let some entryIdx := extNameIdx[extName]? then
-        -- safety: as in `modifyState`
-        states := unsafe extDescrs[entryIdx]!.toEnvExtension.modifyStateImpl states fun s =>
-          let importedEntries :=
-            if s.importedEntries.isEmpty then .replicate mods.size #[] else s.importedEntries
-          { s with importedEntries := importedEntries.set! modIdx entries }
-  return states
+    IO (Array EnvExtensionState) :=
+  setImportedEntriesCore states mods 0 #[]
 
 set_option compiler.ignoreBorrowAnnotation true in
 /--
@@ -2842,15 +2849,16 @@ private def makeImportBase (s : ImportState) (imports : Array Import) (trustLeve
   }
   let publicBase := { privateBase with constants := { map₁ := publicImported }, header.regions := #[] }
   let extensions ← setImportedEntries privateBase.extensions moduleData
-  -- fall back to basic data when not in server
-  let serverData := modules.mapIdx (fun idx mod => mod.serverData? level |>.getD moduleData[idx]!)
   -- `serverData?` selects a different part than `mainModule?` only at `.server`: at `.private`,
   -- `importModulesCore` loads every module as `importAll`. Assumes `level` is the `globalLevel`
   -- the modules were loaded with.
   let serverIsMain := level != .server
   let irBaseExts ← setImportedIREntries privateBase.extensions irData
   let serverBaseExts ←
-    if serverIsMain then pure extensions else setImportedEntries privateBase.extensions serverData
+    if serverIsMain then pure extensions else
+      -- fall back to basic data when not in server
+      let serverData := modules.mapIdx fun idx mod => mod.serverData? level |>.getD moduleData[idx]!
+      setImportedEntries privateBase.extensions serverData
   let privateBase := { privateBase with extensions, irBaseExts }
   let mut env : Environment := {
     base.private := privateBase

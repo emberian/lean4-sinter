@@ -18,11 +18,6 @@ Author: Leonardo de Moura
 
 namespace lean {
 
-extern "C" unsigned lean_level_hash(obj_arg l);
-extern "C" unsigned lean_level_depth(obj_arg l);
-extern "C" uint8 lean_level_has_mvar(obj_arg l);
-extern "C" uint8 lean_level_has_param(obj_arg l);
-
 extern "C" object * lean_level_mk_zero(object*);
 extern "C" object * lean_level_mk_succ(obj_arg);
 extern "C" object * lean_level_mk_param(obj_arg);
@@ -34,10 +29,11 @@ level mk_max_core(level const & l1, level const & l2) { return level(lean_level_
 level mk_imax_core(level const & l1, level const & l2) { return level(lean_level_mk_imax(l1.to_obj_arg(), l2.to_obj_arg())); }
 level mk_univ_param(name const & n) { return level(lean_level_mk_param(n.to_obj_arg())); }
 
-unsigned level::hash() const { return lean_level_hash(to_obj_arg()); }
-unsigned get_depth(level const & l) { return lean_level_depth(l.to_obj_arg()); }
-bool has_param(level const & l) { return lean_level_has_param(l.to_obj_arg()); }
-bool has_mvar(level const & l) { return lean_level_has_mvar(l.to_obj_arg()); }
+// A tool that links this file in front of a release archive resolves the archive's calls to the
+// formerly out-of-line accessors here.
+[[gnu::used]] static unsigned (level::* const g_level_hash)() const = &level::hash;
+[[gnu::used]] static bool (* const g_level_flags[])(level const &) = { has_param, has_mvar };
+[[gnu::used]] static unsigned (* const g_level_depth)(level const &) = get_depth;
 
 extern "C" LEAN_EXPORT uint64_t lean_level_mk_data (uint64_t h, object * depth, uint8_t hasMVar, uint8_t hasParam) {
     if (!is_scalar(depth))
@@ -116,30 +112,28 @@ level mk_imax(level const & l1, level const & l2) {
 }
 
 bool operator==(level const & l1, level const & l2) {
-    if (kind(l1) != kind(l2)) return false;
-    if (hash(l1) != hash(l2)) return false;
-    if (is_eqp(l1, l2))       return true;
-    switch (kind(l1)) {
-    case level_kind::Zero:
-        return true;
-    case level_kind::Param: case level_kind::MVar:
-        return level_id(l1) == level_id(l2);
-    case level_kind::Max: case level_kind::IMax: case level_kind::Succ:
-        if (get_depth(l1) != get_depth(l2))
-            return false;
-        break;
+    level const * a = &l1;
+    level const * b = &l2;
+    while (true) {
+        if (is_eqp(*a, *b)) return true;
+        // Equal levels have equal data, which includes the depth.
+        if (kind(*a) != kind(*b) || a->data() != b->data()) return false;
+        switch (kind(*a)) {
+        case level_kind::Zero:
+            return true;
+        case level_kind::Param: case level_kind::MVar:
+            return level_id(*a) == level_id(*b);
+        case level_kind::Max: case level_kind::IMax:
+            if (level_lhs(*a) != level_lhs(*b)) return false;
+            a = &level_rhs(*a);
+            b = &level_rhs(*b);
+            break;
+        case level_kind::Succ:
+            a = &succ_of(*a);
+            b = &succ_of(*b);
+            break;
+        }
     }
-    switch (kind(l1)) {
-    case level_kind::Zero: case level_kind::Param: case level_kind::MVar:
-        lean_unreachable(); // LCOV_EXCL_LINE
-    case level_kind::Max: case level_kind::IMax:
-        return
-            level_lhs(l1) == level_lhs(l2) &&
-            level_rhs(l1) == level_rhs(l2);
-    case level_kind::Succ:
-        return succ_of(l1) == succ_of(l2);
-    }
-    lean_unreachable(); // LCOV_EXCL_LINE
 }
 
 extern "C" LEAN_EXPORT uint8 lean_level_eq(object * l1, object * l2) {
