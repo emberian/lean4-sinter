@@ -47,7 +47,8 @@ class replace_cache_impl {
     void grow() {
         slot * old = m_slots;
         size_t old_cap = m_mask + 1;
-        size_t cap = 2 * old_cap;
+        // A traversal that outgrows a small table usually visits many more subterms.
+        size_t cap = (old_cap < 1024 ? 4 : 2) * old_cap;
         slot * slots = static_cast<slot *>(std::calloc(cap, sizeof(slot)));
         if (!slots)
             throw std::bad_alloc();

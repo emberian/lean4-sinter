@@ -34,6 +34,19 @@ expr cheap_beta_reduce(expr const & e);
     \pre length(ps) == length(ls) */
 expr instantiate_lparams(expr const & e, names const & ps, levels const & ls);
 
+/** \brief Memoize `instantiate_lparams` on this thread until the end of the scope.
+    Entries retain their operands, which may live in a compacted region. The scope must
+    end before the region of any expression instantiated within it can be unmapped.
+    An inner scope reuses the cache of the enclosing one. */
+class scope_lparams_cache {
+    struct lparams_cache * m_cache;
+public:
+    explicit scope_lparams_cache(size_t capacity);
+    scope_lparams_cache(scope_lparams_cache const &) = delete;
+    scope_lparams_cache & operator=(scope_lparams_cache const &) = delete;
+    ~scope_lparams_cache();
+};
+
 class constant_info;
 /** \brief Instantiate the universe level parameters of the type of the given constant.
     \pre d.get_num_lparams() == length(ls) */

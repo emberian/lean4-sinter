@@ -55,6 +55,8 @@ public:
     diagnostics * get() const { return m_diag; }
 };
 
+class closed_cache;
+
 /* Wrapper for `Lean.Kernel.Environment` */
 class LEAN_EXPORT environment : public object_ref {
     friend class add_inductive_fn;
@@ -65,10 +67,10 @@ class LEAN_EXPORT environment : public object_ref {
     void add_core(constant_info const & info);
     void mark_quot_initialized();
     environment add(constant_info const & info) const;
-    environment add_axiom(declaration const & d, bool check) const;
-    environment add_definition(declaration const & d, bool check) const;
-    environment add_theorem(declaration const & d, bool check) const;
-    environment add_opaque(declaration const & d, bool check) const;
+    environment add_axiom(declaration const & d, bool check, closed_cache * closed) const;
+    environment add_definition(declaration const & d, bool check, closed_cache * closed) const;
+    environment add_theorem(declaration const & d, bool check, closed_cache * closed) const;
+    environment add_opaque(declaration const & d, bool check, closed_cache * closed) const;
     environment add_mutual(declaration const & d, bool check) const;
     environment add_quot() const;
     environment add_inductive(declaration const & d) const;
@@ -108,6 +110,9 @@ public:
 };
 
 void wait_for_replay_proof(constant_info const & info);
+/** \brief Drop the terms retained between declarations. Must run before compacted regions are unmapped,
+    since these terms may point into them. */
+void clear_closed_caches();
 void check_no_metavar_no_fvar(environment const & env, name const & n, expr const & e);
 void check_no_loose_bvars(environment const & env, expr const & e);
 

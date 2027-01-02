@@ -41,7 +41,16 @@ public:
         expr_pair_set             m_failure;
         infer_cache               m_unfold;
         type_checker_cache<bool>  m_is_prop;
-        optional<constant_info>   m_constants[32];
+        /* Recently used constants, by the address of the name and by its hash. Modules do not
+           share their name objects, so a constant is reached through several addresses. */
+        struct constant_ref {
+            name                    m_name;
+            optional<constant_info> m_info;
+        };
+        constant_ref              m_constant_refs[256];
+        optional<constant_info>   m_constants[128];
+        /* Consulted after the caches above, which also receive every hit. */
+        closed_cache *            m_closed = nullptr;
         friend type_checker;
     public:
         state(environment const & env);
@@ -69,7 +78,11 @@ private:
     void check_level(level const & l);
     expr infer_fvar(expr const & e);
     expr infer_lit(expr const & e);
+    closed_cache * closed_cache_for(expr const & e) const {
+        return m_st->m_closed && !m_eager_reduce && closed_cache::accepts(e) ? m_st->m_closed : nullptr;
+    }
     optional<constant_info> const & find_constant(name const & n) const;
+    constant_info const & get_constant(name const & n) const;
     expr infer_constant(expr const & e, bool infer_only);
     expr infer_lambda(expr const & e, bool infer_only);
     expr infer_pi(expr const & e, bool infer_only);
@@ -130,6 +143,10 @@ public:
     ~type_checker();
 
     environment const & env() const { return m_st->m_env; }
+
+    /** \brief Reuse results about closed terms from earlier declarations. Every entry of \c cache must
+        have been computed in an environment that \c env() extends, see \c closed_cache. */
+    void set_closed_cache(closed_cache * cache) { m_st->m_closed = cache; }
 
     /** \brief Return the type of \c t.
         It does not check whether the input expression is type correct or not.

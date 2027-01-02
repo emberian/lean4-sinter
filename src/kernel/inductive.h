@@ -55,13 +55,25 @@ expr string_lit_to_constructor(expr const & e);
 /* Auxiliary method for \c to_cnstr_when_structure, convert `e` into `mk e.1 ... e.n` */
 expr expand_eta_struct(environment const & env, expr const & e_type, expr const & e);
 
+inline bool is_non_rec_structure(optional<constant_info> const & info) {
+    if (!info || !info->is_inductive()) return false;
+    auto const & val = info->to_inductive_val();
+    return val.get_ncnstrs() == 1 && val.get_nindices() == 0 && !val.is_rec();
+}
+
 /* If `e` is not a constructor application and its type `C ...` is a non-recursive structure, return `C.mk e.1 ... e.n`,
    where `C.mk` is `C`s constructor. */
-template<typename WHNF, typename INFER>
-inline expr to_cnstr_when_structure(environment const & env, recursor_val const & rec_val, expr const & e,
-                                    WHNF const & whnf, INFER const & infer_type) {
+template<typename FIND, typename WHNF, typename INFER>
+inline expr to_cnstr_when_structure(environment const & env, FIND const & find, recursor_val const & rec_val,
+                                    expr const & e, WHNF const & whnf, INFER const & infer_type) {
+    expr const & fn = get_app_fn(e);
+    if (is_constant(fn)) {
+        // The usual case, and cheaper to recognize than the recursor's own structure.
+        auto const & info = find(const_name(fn));
+        if (info && info->is_constructor()) return e;
+    }
     name const & induct_name = rec_val.get_major_induct();
-    if (!is_non_rec_structure(env, induct_name) || is_constructor_app(env, e))
+    if (!is_non_rec_structure(find(induct_name)))
         return e;
     expr e_type = whnf(infer_type(e));
     if (!is_constant(get_app_fn(e_type), induct_name))
@@ -86,13 +98,14 @@ inline expr to_cnstr_when_structure(environment const & env, recursor_val const 
     return expand_eta_struct(env, e_type, e);
 }
 
-template<typename WHNF, typename INFER, typename IS_DEF_EQ, typename IS_PROP>
-inline optional<expr> inductive_reduce_rec(environment const & env, expr const & e,
+/* `find` looks up a constant of `env`. Its result is only borrowed until the next lookup. */
+template<typename FIND, typename WHNF, typename INFER, typename IS_DEF_EQ, typename IS_PROP>
+inline optional<expr> inductive_reduce_rec(environment const & env, FIND const & find, expr const & e,
                                            WHNF const & whnf, INFER const & infer_type, IS_DEF_EQ const & is_def_eq,
                                            IS_PROP const & is_prop) {
     expr const & rec_fn   = get_app_fn(e);
     if (!is_constant(rec_fn)) return none_expr();
-    optional<constant_info> rec_info = env.find(const_name(rec_fn));
+    optional<constant_info> rec_info = find(const_name(rec_fn));
     if (!rec_info || !rec_info->is_recursor()) return none_expr();
     buffer<expr> rec_args;
     get_app_args(e, rec_args);
@@ -110,7 +123,7 @@ inline optional<expr> inductive_reduce_rec(environment const & env, expr const &
     else if (is_string_lit(major))
         major = whnf(string_lit_to_constructor(major));
     else
-        major = to_cnstr_when_structure(env, rec_val, major, whnf, infer_type);
+        major = to_cnstr_when_structure(env, find, rec_val, major, whnf, infer_type);
     optional<recursor_rule> rule = get_rec_rule_for(rec_val, major);
     if (!rule) return none_expr();
     buffer<expr> major_args;

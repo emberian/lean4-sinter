@@ -15,6 +15,7 @@ Optional Linux resident reducer. This header is private to type_checker.cpp.
 #include <csignal>
 #include <limits>
 #include <mutex>
+#include <shared_mutex>
 #include <chrono>
 #include <unordered_map>
 #include <unordered_set>
@@ -29,6 +30,10 @@ Optional Linux resident reducer. This header is private to type_checker.cpp.
 
 namespace lean::sinter {
 static thread_local bool in_stock = false;
+// Set while an open pair is rechecked locally. Closed subterms can still be settled.
+static thread_local bool no_open = false;
+// Set within a budgeted comparison of closed naturals. It covers every nested one.
+static thread_local bool in_nat = false;
 static thread_local unsigned * fuel = nullptr;
 struct exhausted {};
 static inline void tick() {
@@ -606,28 +611,69 @@ static void check_equations(environment const & env, declarations const & added)
     }
 }
 
+// `Nat.beq` decides conversion of closed naturals if it satisfies its defining
+// equations in this environment: it then only returns true once both sides have
+// unfolded to the same numeral. The case of two literals is a kernel primitive.
+static bool decides_nat(environment const & env) {
+    name beq_name{"Nat","beq"};
+    auto d = env.find(beq_name);
+    if (!d || !d->is_definition() || d->get_num_lparams()) return false;
+    local_ctx ctx;
+    name_generator gen;
+    expr nat = mk_const(name("Nat")), beq = mk_const(beq_name), succ = mk_const(name{"Nat","succ"});
+    expr m = ctx.mk_local_decl(gen,name(),nat), n = ctx.mk_local_decl(gen,name(),nat);
+    expr zero = mk_lit(literal(::lean::nat(0))), no = mk_const(name{"Bool","false"});
+    type_checker tc(env,ctx);
+    auto eq = [&](expr const & a, expr const & b, expr const & v) {
+        expr t = mk_app(beq,a,b);
+        return is_constant(tc.whnf(tc.check(t)),name("Bool")) && tc.is_def_eq(t,v);
+    };
+    return eq(zero,mk_app(succ,n),no) && eq(mk_app(succ,m),zero,no) &&
+        eq(mk_app(succ,m),mk_app(succ,n),mk_app(beq,m,n));
+}
+
+extern "C" lean_obj_res lean_imported_consts_find_entry_cached(
+    b_lean_obj_arg cache, b_lean_obj_arg root, b_lean_obj_arg n);
+
 class worker {
     std::mutex lock;
     int fd = -1;
     pid_t pid = -1;
 
-    // Pin just Environment.constants (its first object field). Two environments
-    // may differ only in diagnostics or extensions. Owning the map rules out
-    // address reuse and in-place mutation while this session relies on it.
+    // Pin Environment.constants (field 0) and its immutable imported map₁
+    // (ConstMap field 0). Parallel Elab.async branches share the exact same
+    // map₁ pointer; only local declarations in map₂ can differ between them.
+    // A default object_ref holds box(0), never a null pointer.
     object_ref constants;
+    object_ref imported;
     std::atomic<object *> last{nullptr};
     static object * key(environment const & env) { return cnstr_get(env.raw(), 0); }
+    static object * imported_map(environment const & env) { return cnstr_get(key(env), 0); }
+    static bool is_in_imported(object * map1, name const & n, constant_info const & d) {
+        object * res = lean_imported_consts_find_entry_cached(cnstr_get(map1, 0), map1, n.raw());
+        if (is_scalar(res)) return false;
+        object * pair = cnstr_get(res, 0);
+        bool same = cnstr_get(pair, 0) == d.raw();
+        dec(res);
+        return same;
+    }
     void remember(environment const & env) {
         auto map = key(env);
         if (map == constants.raw()) return;
         mark_mt(map);
         constants = object_ref(map, true);
+        if (is_scalar(imported.raw())) {
+            auto imp = imported_map(env);
+            mark_mt(imp);
+            imported = object_ref(imp, true);
+        }
         last.store(map, std::memory_order_relaxed);
     }
     void stop() {
         last.store(nullptr, std::memory_order_relaxed);
         constants = object_ref();
-        sent.clear(); audited.clear();
+        imported = object_ref();
+        sent.clear(); audited.clear(); audited_local.clear();
         if (fd >= 0) close(fd);
         if (pid > 0) {
             pid_t state;
@@ -674,7 +720,7 @@ class worker {
         if (trace) std::fprintf(stderr, "sinter: worker spawn pid=%d\n", pid);
         return true;
     }
-    declarations sent, audited;
+    declarations sent, audited, audited_local;
     std::vector<constant_info> blocked;
     bool refusedBefore(environment const & env, expr const & e) {
         if (blocked.empty()) return false;
@@ -740,10 +786,28 @@ public:
         using namespace std::chrono;
         auto startTime = steady_clock::now();
         // Siblings and unchecked changes have no ancestry guarantee.
+        // When map₁ (imported .olean constants) is pointer-identical across
+        // Elab.async branches, only local constants in audited_local need checks.
         if (constants.raw() != key(env)) {
-            for (auto const & [n,d] : audited) {
-                auto now = env.find(n);
-                if (!now || now->raw() != d.raw()) { stop(); break; }
+            object * cur_imported = imported_map(env);
+            if (imported.raw() == cur_imported) {
+                for (auto const & [n, d] : audited_local) {
+                    auto now = env.find(n);
+                    if (!now || now->raw() != d.raw()) { stop(); break; }
+                }
+            } else {
+                for (auto const & [n, d] : audited) {
+                    auto now = env.find(n);
+                    if (!now || now->raw() != d.raw()) { stop(); break; }
+                }
+                if (!audited.empty()) {
+                    audited_local.clear();
+                    for (auto const & [n, d] : audited) {
+                        if (!is_in_imported(cur_imported, n, d)) audited_local.emplace(n, d);
+                    }
+                    mark_mt(cur_imported);
+                    imported = object_ref(cur_imported, true);
+                }
             }
             if (!audited.empty()) remember(env);
         }
@@ -793,7 +857,15 @@ public:
         // different Lean threads. Commit only after a complete response.
         for (auto const & [n,d] : q.added) { mark_mt(n.raw()); mark_mt(d.raw()); }
         sent.merge(q.added);
-        for (auto const & [n,d] : a.added) { mark_mt(n.raw()); mark_mt(d.raw()); }
+        object * cur_imported = imported_map(env);
+        if (is_scalar(imported.raw())) {
+            mark_mt(cur_imported);
+            imported = object_ref(cur_imported, true);
+        }
+        for (auto const & [n,d] : a.added) {
+            mark_mt(n.raw()); mark_mt(d.raw());
+            if (!is_in_imported(imported.raw(), n, d)) audited_local.emplace(n, d);
+        }
         audited.merge(a.added);
         remember(env);
         // R2? commits the declaration delta, but supplies no conversion.
@@ -821,7 +893,97 @@ static sessions & resident(bool open) {
     static sessions closed, pairs;
     return open ? pairs : closed;
 }
+
+// Per-constant positive/negative cache for Meta.Sinter.environment? over
+// imported constants. Keyed by pinned (map₁, reducibilityExtra, flags) so
+// parallel Elab.async branches share verified outcomes with shared_mutex
+// reader concurrency, and cleared before any compacted region is unmapped.
+class meta_env_cache {
+    struct slot {
+        object_ref map1;
+        object_ref extra;
+        uint8_t flags = 0;
+        uint64_t stamp = 0;
+        std::unordered_map<object *, uint8_t> status; // 1 = valid, 2 = invalid
+    };
+    static constexpr size_t max_slots = 4;
+    static constexpr size_t max_entries = 65536;
+    std::shared_mutex rwlock;
+    std::array<slot, max_slots> slots;
+    uint64_t clock = 0;
+public:
+    uint8_t check(b_obj_arg map1, b_obj_arg extra, uint8_t flags, b_obj_arg cinfo) {
+        std::shared_lock<std::shared_mutex> guard(rwlock);
+        for (auto const & s : slots) {
+            if (s.map1.raw() == map1 && s.extra.raw() == extra && s.flags == flags) {
+                auto it = s.status.find(cinfo);
+                return it == s.status.end() ? 0 : it->second;
+            }
+        }
+        return 0;
+    }
+    void record(b_obj_arg map1, b_obj_arg extra, uint8_t flags, b_obj_arg cinfos, uint8_t val) {
+        size_t n = lean_array_size(cinfos);
+        if (!n) return;
+        std::unique_lock<std::shared_mutex> guard(rwlock);
+        slot * target = nullptr;
+        for (auto & s : slots) {
+            if (s.map1.raw() == map1 && s.extra.raw() == extra && s.flags == flags) {
+                target = &s;
+                break;
+            }
+        }
+        if (!target) {
+            target = &slots[0];
+            for (auto & s : slots) {
+                if (is_scalar(s.map1.raw())) { target = &s; break; }
+                if (s.stamp < target->stamp) target = &s;
+            }
+            mark_mt(map1);
+            mark_mt(extra);
+            target->map1 = object_ref(map1, true);
+            target->extra = object_ref(extra, true);
+            target->flags = flags;
+            target->status.clear();
+        }
+        target->stamp = ++clock;
+        for (size_t i = 0; i < n && target->status.size() < max_entries; ++i)
+            target->status[lean_array_get_core(cinfos, i)] = val;
+    }
+    void clear() {
+        std::unique_lock<std::shared_mutex> guard(rwlock);
+        for (auto & s : slots) {
+            s.map1 = object_ref();
+            s.extra = object_ref();
+            s.flags = 0;
+            s.stamp = 0;
+            s.status.clear();
+        }
+    }
+};
+
+static meta_env_cache & meta_env() {
+    static meta_env_cache cache;
+    return cache;
+}
 #endif
+
+static uint8_t meta_env_check(b_obj_arg map1, b_obj_arg extra, uint8_t flags, b_obj_arg cinfo) {
+#if defined(__linux__) && defined(__x86_64__)
+    return meta_env().check(map1, extra, flags, cinfo);
+#else
+    (void)map1; (void)extra; (void)flags; (void)cinfo;
+    return 0;
+#endif
+}
+
+static void meta_env_record(b_obj_arg map1, b_obj_arg extra, uint8_t flags, b_obj_arg cinfos, uint8_t val) {
+#if defined(__linux__) && defined(__x86_64__)
+    meta_env().record(map1, extra, flags, cinfos, val);
+#else
+    (void)map1; (void)extra; (void)flags; (void)cinfos; (void)val;
+#endif
+}
 
 void on_extension(environment const & parent, environment const & child) {
 #if defined(__linux__) && defined(__x86_64__)
@@ -834,6 +996,7 @@ void on_extension(environment const & parent, environment const & child) {
 // Drop all workers' environments and all local references before unmapping.
 void before_region_free() {
 #if defined(__linux__) && defined(__x86_64__)
+    meta_env().clear();
     for (bool open : {false, true})
         for (auto & w : resident(open)) w.reset();
 #endif

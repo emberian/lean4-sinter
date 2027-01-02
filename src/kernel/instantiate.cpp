@@ -6,6 +6,7 @@ Author: Leonardo de Moura
 */
 #include <algorithm>
 #include <limits>
+#include <memory>
 #include "kernel/replace_fn.h"
 #include "kernel/declaration.h"
 #include "kernel/kernel_exception.h"
@@ -169,24 +170,100 @@ expr cheap_beta_reduce(expr const & e) {
     }
 }
 
+// As `instantiate(level, ps, ls)`, without an indirect call at every node.
+static level instantiate_level(level const & l, names const & ps, levels const & ls) {
+    if (!has_param(l)) return l;
+    switch (l.kind()) {
+    case level_kind::Param: {
+        names const * p = &ps;
+        levels const * u = &ls;
+        for (; !is_nil(*p) && !is_nil(*u); p = &tail(*p), u = &tail(*u))
+            if (head(*p) == param_id(l)) return head(*u);
+        return l;
+    }
+    case level_kind::Succ:
+        return update_succ(l, instantiate_level(succ_of(l), ps, ls));
+    case level_kind::Max: case level_kind::IMax: {
+        level l1 = instantiate_level(level_lhs(l), ps, ls);
+        level l2 = instantiate_level(level_rhs(l), ps, ls);
+        return update_max(l, l1, l2);
+    }
+    case level_kind::Zero: case level_kind::MVar:
+        return l;
+    }
+    lean_unreachable(); // LCOV_EXCL_LINE
+}
+
 // Keeps `map_reuse`'s buffer out of `replace_tpl`'s recursive stack frame.
 __attribute__((noinline))
 static expr instantiate_const_lparams(expr const & e, names const & lps, levels const & ls) {
-    return update_constant(e, map_reuse(const_levels(e), [&](level const & l) { return instantiate(l, lps, ls); }));
+    return update_constant(e, map_reuse(const_levels(e), [&](level const & l) { return instantiate_level(l, lps, ls); }));
+}
+
+static expr instantiate_lparams_core(expr const & e, names const & lps, levels const & ls) {
+    return replace_tpl(e, [&](expr const & e, unsigned) -> optional<expr> {
+            if (is_constant(e)) {
+                return some_expr(instantiate_const_lparams(e, lps, ls));
+            } else if (is_sort(e)) {
+                return some_expr(update_sort(e, instantiate_level(sort_level(e), lps, ls)));
+            } else {
+                return none_expr();
+            }
+        }, true, [](expr const & e, unsigned) { return !has_param_univ(e); });
+}
+
+// Direct mapped. Every checker instantiates the same library signatures, values and
+// recursor rules, mostly at the same few levels. The parameter names belong to the
+// key: compaction shares one expression between declarations that bind them differently.
+struct lparams_cache {
+    struct entry {
+        expr   source;
+        names  params;
+        levels args;
+        expr   result;
+    };
+    std::unique_ptr<optional<entry>[]> m_entries;
+    size_t m_mask;
+
+    explicit lparams_cache(size_t capacity) :
+        m_entries(new optional<entry>[capacity]), m_mask(capacity - 1) {
+        lean_assert(capacity && !(capacity & m_mask));
+    }
+
+    expr operator()(expr const & e, names const & ps, levels const & ls) {
+        uint64_t h = reinterpret_cast<uintptr_t>(e.raw()) >> 3;
+        for (level const & l : ls) h = h * 31 + hash(l);
+        h *= 0x9E3779B97F4A7C15ull;
+        auto & slot = m_entries[(h >> 32) & m_mask];
+        if (slot && is_eqp(slot->source, e) &&
+            (slot->params.raw() == ps.raw() || slot->params == ps) &&
+            (slot->args.raw() == ls.raw() || slot->args == ls))
+            return slot->result;
+        expr r = instantiate_lparams_core(e, ps, ls);
+        slot = entry{e, ps, ls, r};
+        return r;
+    }
+};
+
+static thread_local lparams_cache * g_lparams_cache = nullptr;
+
+scope_lparams_cache::scope_lparams_cache(size_t capacity) :
+    m_cache(g_lparams_cache ? nullptr : new lparams_cache(capacity)) {
+    if (m_cache) g_lparams_cache = m_cache;
+}
+
+scope_lparams_cache::~scope_lparams_cache() {
+    if (!m_cache) return;
+    g_lparams_cache = nullptr;
+    delete m_cache;
 }
 
 expr instantiate_lparams(expr const & e, names const & lps, levels const & ls) {
     if (!has_param_univ(e))
         return e;
-    return replace_tpl(e, [&](expr const & e, unsigned) -> optional<expr> {
-            if (is_constant(e)) {
-                return some_expr(instantiate_const_lparams(e, lps, ls));
-            } else if (is_sort(e)) {
-                return some_expr(update_sort(e, instantiate(sort_level(e), lps, ls)));
-            } else {
-                return none_expr();
-            }
-        }, true, [](expr const & e, unsigned) { return !has_param_univ(e); });
+    if (auto * cache = g_lparams_cache)
+        return (*cache)(e, lps, ls);
+    return instantiate_lparams_core(e, lps, ls);
 }
 
 expr instantiate_type_lparams(constant_info const & info, levels const & ls) {

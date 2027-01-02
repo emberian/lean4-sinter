@@ -10,7 +10,6 @@ Author: Leonardo de Moura
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
-#include <deque>
 #include <iterator>
 #include <utility>
 #include <vector>
@@ -26,6 +25,7 @@ Author: Leonardo de Moura
 #include "kernel/ptr_pair_set.h"
 #include "kernel/kernel_exception.h"
 #include "kernel/type_checker.h"
+#include "kernel/instantiate.h"
 #include "kernel/quot.h"
 
 namespace lean {
@@ -83,26 +83,7 @@ void environment::mark_quot_initialized() {
     m_obj = lean_environment_mark_quot_init(m_obj);
 }
 
-#ifdef LEAN_MULTI_THREAD
-// Replay workers see a single chain of checked extensions. Only cache
-// successful lookups on the exact assigned snapshot, never a nested environment.
-struct replay_lookups {
-    object * snapshot = nullptr;
-    optional<constant_info> entries[8192];
-};
-static thread_local replay_lookups * g_replay_lookups = nullptr;
-#endif
-
 optional<constant_info> environment::find(name const & n) const {
-#ifdef LEAN_MULTI_THREAD
-    if (auto * cache = g_replay_lookups; cache && cache->snapshot == raw()) {
-        auto & slot = cache->entries[n.hash() % std::size(cache->entries)];
-        if (slot && slot->get_name() == n) return slot;
-        auto info = to_optional<constant_info>(lean_environment_find(to_obj_arg(), n.to_obj_arg()));
-        if (info) slot = info;
-        return info;
-    }
-#endif
     return to_optional<constant_info>(lean_environment_find(to_obj_arg(), n.to_obj_arg()));
 }
 
@@ -168,13 +149,82 @@ static void check_constant_val(environment const & env, constant_val const & v, 
     checker.ensure_sort(sort, v.get_type());
 }
 
-static void check_constant_val(environment const & env, constant_val const & v, diagnostics * diag, definition_safety ds) {
-    type_checker checker(env, diag, ds);
-    check_constant_val(env, v, checker);
+/* Closed caches of the environments most recently extended by `environment::add`. Elaboration and
+   sequential replay add declarations to the latest extension, possibly from different threads.
+   Other branches may define the same names differently, so a cache is only handed out for the very
+   constant map that the previous checked addition returned. Holding on to the map rules out address
+   reuse. An idle cache only retains terms of its own chain, and `clear` drops them all. */
+class closed_cache_pool {
+    struct chain {
+        std::unique_ptr<closed_cache> cache;
+        object_ref constants;
+        bool quot;
+    };
+    static constexpr size_t max_idle = 4;
+    std::mutex m_mutex;
+    std::vector<chain> m_idle; // least recently used first
+
+    static object * constants_of(environment const & env) { return cnstr_get(env.raw(), 0); }
+
+    std::vector<chain>::iterator find(environment const & env) {
+        bool quot = env.is_quot_initialized();
+        return std::find_if(m_idle.begin(), m_idle.end(), [&](chain const & c) {
+            return c.constants.raw() == constants_of(env) && c.quot == quot;
+        });
+    }
+
+    static object_ref pin(environment const & env) {
+        mark_mt(constants_of(env));
+        return object_ref(constants_of(env), true);
+    }
+public:
+    std::unique_ptr<closed_cache> take(environment const & env) {
+        std::lock_guard<std::mutex> guard(m_mutex);
+        auto it = find(env);
+        bool hit = it != m_idle.end();
+        if (!hit) {
+            if (m_idle.size() < max_idle) return std::make_unique<closed_cache>(true);
+            it = m_idle.begin();
+        }
+        auto cache = std::move(it->cache);
+        m_idle.erase(it);
+        // Still under the lock: another thread may be about to unmap what these terms refer to.
+        if (!hit) cache->clear();
+        return cache;
+    }
+
+    void give(std::unique_ptr<closed_cache> cache, environment const & env) {
+        chain c{std::move(cache), pin(env), env.is_quot_initialized()};
+        std::lock_guard<std::mutex> guard(m_mutex);
+        if (m_idle.size() >= max_idle) m_idle.erase(m_idle.begin());
+        m_idle.push_back(std::move(c));
+    }
+
+    void advance(environment const & parent, environment const & child) {
+        std::lock_guard<std::mutex> guard(m_mutex);
+        auto it = find(parent);
+        if (it == m_idle.end()) return;
+        it->constants = pin(child);
+        it->quot = child.is_quot_initialized();
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> guard(m_mutex);
+        m_idle.clear();
+    }
+};
+
+static closed_cache_pool & closed_caches() {
+    // Never destroyed, since imported regions and the allocator may go first.
+    static auto * pool = new closed_cache_pool;
+    return *pool;
 }
 
-static void check_constant_val(environment const & env, constant_val const & v, diagnostics * diag, bool safe_only) {
-    check_constant_val(env, v, diag, safe_only ? definition_safety::safe : definition_safety::unsafe);
+void clear_closed_caches() { closed_caches().clear(); }
+
+// Diagnostics count every unfolding, including those that a cached result would skip.
+static void reuse_closed(type_checker & checker, scoped_diagnostics const & diag, closed_cache * closed) {
+    if (!diag.get()) checker.set_closed_cache(closed);
 }
 
 void environment::add_core(constant_info const & info) {
@@ -185,15 +235,18 @@ environment environment::add(constant_info const & info) const {
     return environment(lean_environment_add(to_obj_arg(), info.to_obj_arg()));
 }
 
-environment environment::add_axiom(declaration const & d, bool check) const {
+environment environment::add_axiom(declaration const & d, bool check, closed_cache * closed) const {
     scoped_diagnostics diag(*this, check);
     axiom_val const & v = d.to_axiom_val();
-    if (check)
-        check_constant_val(*this, v.to_constant_val(), diag.get(), !d.is_unsafe());
+    if (check) {
+        type_checker checker(*this, diag.get(), d.is_unsafe() ? definition_safety::unsafe : definition_safety::safe);
+        reuse_closed(checker, diag, closed);
+        check_constant_val(*this, v.to_constant_val(), checker);
+    }
     return diag.update(add(constant_info(d)));
 }
 
-environment environment::add_definition(declaration const & d, bool check) const {
+environment environment::add_definition(declaration const & d, bool check, closed_cache * closed) const {
     scoped_diagnostics diag(*this, check);
     definition_val const & v = d.to_definition_val();
     if (v.is_unsafe()) {
@@ -215,6 +268,7 @@ environment environment::add_definition(declaration const & d, bool check) const
     } else {
         if (check) {
             type_checker checker(*this, diag.get());
+            reuse_closed(checker, diag, closed);
             check_constant_val(*this, v.to_constant_val(), checker);
             check_no_metavar_no_fvar(*this, v.get_name(), v.get_value());
             expr val_type = checker.check(v.get_value(), v.get_lparams());
@@ -240,25 +294,37 @@ static void check_body(environment const & env, declaration const & d, constant_
         throw definition_type_mismatch_exception(env, d, val_type);
 }
 
-environment environment::add_theorem(declaration const & d, bool check) const {
+/* Hash-cons the type and value of a theorem. The compactor has already done so for terms of an
+   imported region. The tables are gone before checking starts: they assume that the copies stay
+   private to one thread, while a shared closed cache publishes some of them. */
+static std::pair<expr, expr> share_theorem(theorem_val const & v) {
+    if (lean_is_persistent(v.get_type().raw()) && lean_is_persistent(v.get_value().raw()))
+        return {v.get_type(), v.get_value()};
+    sharecommon_persistent_fn share;
+    expr val(share(v.get_value().raw()));
+    expr type(share(v.get_type().raw()));
+    return {type, val};
+}
+
+environment environment::add_theorem(declaration const & d, bool check, closed_cache * closed) const {
     scoped_diagnostics diag(*this, check);
     theorem_val const & v = d.to_theorem_val();
     if (check) {
+        auto [type, val] = share_theorem(v);
         type_checker checker(*this, diag.get());
-        sharecommon_persistent_fn share;
-        expr val(share(v.get_value().raw()));
-        expr type(share(v.get_type().raw()));
+        reuse_closed(checker, diag, closed);
         check_theorem_header(*this, v, type, checker);
         check_body(*this, d, v.to_constant_val(), val, type, checker);
     }
     return diag.update(add(constant_info(d)));
 }
 
-environment environment::add_opaque(declaration const & d, bool check) const {
+environment environment::add_opaque(declaration const & d, bool check, closed_cache * closed) const {
     scoped_diagnostics diag(*this, check);
     opaque_val const & v = d.to_opaque_val();
     if (check) {
         type_checker checker(*this, diag.get());
+        reuse_closed(checker, diag, closed);
         check_constant_val(*this, v.to_constant_val(), checker);
         check_body(*this, d, v.to_constant_val(), v.get_value(), v.get_type(), checker);
     }
@@ -319,10 +385,7 @@ void environment::check_replay_body(declaration const & d) const {
     type_checker checker(*this);
     if (d.is_theorem()) {
         auto const & v = d.to_theorem_val();
-        // Hash-consed copies and the checker's caches stay local to this worker.
-        sharecommon_persistent_fn share;
-        expr val(share(v.get_value().raw()));
-        expr type(share(v.get_type().raw()));
+        auto [type, val] = share_theorem(v);
         check_body(*this, d, v.to_constant_val(), val, type, checker);
     } else if (d.is_opaque() && !d.is_unsafe()) {
         auto const & v = d.to_opaque_val();
@@ -403,16 +466,30 @@ environment environment::add_mutual(declaration const & d, bool check) const {
 }
 
 environment environment::add(declaration const & d, bool check) const {
-    switch (d.kind()) {
-    case declaration_kind::Axiom:            return add_axiom(d, check);
-    case declaration_kind::Definition:       return add_definition(d, check);
-    case declaration_kind::Theorem:          return add_theorem(d, check);
-    case declaration_kind::Opaque:           return add_opaque(d, check);
-    case declaration_kind::MutualDefinition: return add_mutual(d, check);
-    case declaration_kind::Quot:             return add_quot();
-    case declaration_kind::Inductive:        return add_inductive(d);
+    auto add_with = [&](closed_cache * closed) {
+        switch (d.kind()) {
+        case declaration_kind::Axiom:            return add_axiom(d, check, closed);
+        case declaration_kind::Definition:       return add_definition(d, check, closed);
+        case declaration_kind::Theorem:          return add_theorem(d, check, closed);
+        case declaration_kind::Opaque:           return add_opaque(d, check, closed);
+        case declaration_kind::MutualDefinition: return add_mutual(d, check);
+        case declaration_kind::Quot:             return add_quot();
+        case declaration_kind::Inductive:        return add_inductive(d);
+        }
+        lean_unreachable();
+    };
+    bool single = d.is_axiom() || d.is_definition() || d.is_theorem() || d.is_opaque();
+    if (check && single && !d.is_unsafe()) {
+        // A rejected declaration takes its cache down with it.
+        auto cache = closed_caches().take(*this);
+        environment result = add_with(cache.get());
+        closed_caches().give(std::move(cache), result);
+        return result;
     }
-    lean_unreachable();
+    environment result = add_with(nullptr);
+    // All of these only introduce new names. Unchecked additions do not guarantee that.
+    if (check) closed_caches().advance(*this, result);
+    return result;
 }
 /*
 addDeclCore (env : Environment) (maxHeartbeats : USize) (maxRecDepth : USize) (decl : @& Declaration)
@@ -555,6 +632,7 @@ class replay_graph {
     struct scanner {
         struct visit { object * ptr; index_t decl = absent; };
         visit hot[4096];
+        size_t nodes = 0;
         indices seen;
         indices deps;
         explicit scanner(size_t n) : seen(n, absent) {}
@@ -569,6 +647,7 @@ class replay_graph {
             } else {
                 v = {e.raw(), i};
             }
+            ++nodes;
             auto visit = [&](expr const & part) { walk(part, i, overflow, use); };
             switch (e.kind()) {
             case expr_kind::App: visit(app_fn(e)); visit(app_arg(e)); break;
@@ -591,6 +670,7 @@ class replay_graph {
     void scan(index_t i, scanner & s) const {
         auto const & ci = decls[i];
         s.deps.clear();
+        s.nodes = 1;
         auto use = [&](name const & n) {
             auto j = lookup(n);
             if (j == absent) return;
@@ -613,6 +693,8 @@ public:
     constants decls;
     indices pending, generated, ready;
     size_t nodes = 0;
+    // Distinct subterms of a declaration, and of the longest chain of dependents starting with it.
+    std::vector<uint64_t> cost, chain;
 
     void extract(object * tree, size_t threads) {
         // This covers all reachable types and values. Forcing a shared thunk
@@ -664,6 +746,7 @@ public:
         size_t n = decls.size();
         struct edge { index_t from, to; };
         std::vector<std::vector<edge>> parts(threads);
+        cost.resize(n);
         std::atomic<size_t> next{0};
         replay_workers(threads, [&](size_t t) {
             scanner s(n);
@@ -672,6 +755,7 @@ public:
                 if (start >= n) break;
                 for (size_t i = start; i < std::min(n, start + 32); ++i) {
                     scan(i, s);
+                    cost[i] = s.nodes;
                     for (auto j : s.deps) parts[t].push_back({j, owner[i]});
                 }
             }
@@ -704,9 +788,14 @@ public:
         for (size_t i = 0; i < order.size(); ++i)
             successors(order[i], [&](index_t j) { if (!--counts[j]) order.push_back(j); });
         require_replay(order.size() == nodes);
+        chain = cost;
+        for (size_t k = order.size(); k-- > 0;) {
+            auto i = order[k];
+            uint64_t rest = 0;
+            successors(i, [&](index_t j) { rest = std::max(rest, chain[j]); });
+            chain[i] += rest;
+        }
     }
-
-    bool leaf(index_t i) const { return offsets[i] == offsets[i+1]; }
 
     declaration block(index_t i) const {
         auto const & ci = decls[i];
@@ -749,11 +838,12 @@ public:
 
 // The theorem and definition cases use the same checker for the header and
 // body. Imported expressions are already shared by the olean compactor.
-static void verify_constant(environment const & env, constant_info const & ci) {
+static void verify_constant(environment const & env, constant_info const & ci, closed_cache & closed) {
     // declaration.h already asserts matching tags for definitions, theorems and axioms.
     static_assert(static_cast<unsigned>(declaration_kind::Opaque) == static_cast<unsigned>(constant_info_kind::Opaque));
     declaration d(ci.raw(), true);
     type_checker checker(env);
+    checker.set_closed_cache(&closed);
     if (ci.is_definition()) {
         auto const & v = ci.to_definition_val();
         check_constant_val(env, v.to_constant_val(), checker);
@@ -772,23 +862,41 @@ static void verify_constant(environment const & env, constant_info const & ci) {
     }
 }
 
-// One publisher owns all environment updates. Each worker checks a complete
-// declaration against the immutable prefix it took from the queue. In particular
+// One publisher owns all environment updates. Each worker checks complete
+// declarations against the immutable prefix it took from the queue. In particular
 // neither a definition nor a reducible proof can be read before its body passes.
 class replay_scheduler {
+    // Workers take several small declarations at once while there are plenty for everybody.
+    static constexpr size_t max_batch = 16;
+    static constexpr uint64_t max_batch_cost = 1024;
+
     replay_graph & graph;
+    size_t workers = 1;
     std::mutex lock;
     std::condition_variable work, result;
     bool stopped = false;
+    std::atomic<size_t> waiting{0};
     indices completed, structural;
-    std::deque<index_t> queue;
+    indices queue; // heap: start the longest remaining chain first
     environment published;
+
+    bool later(index_t i, index_t j) const { return graph.chain[i] < graph.chain[j]; }
 
     void enqueue(index_t i) {
         auto const & ci = graph.decls[i];
-        if (ci.is_inductive() || ci.is_quot()) structural.push_back(i);
-        else if (graph.leaf(i)) queue.push_back(i);
-        else queue.push_front(i);
+        if (ci.is_inductive() || ci.is_quot()) {
+            structural.push_back(i);
+        } else {
+            queue.push_back(i);
+            std::push_heap(queue.begin(), queue.end(), [&](index_t a, index_t b) { return later(a, b); });
+        }
+    }
+
+    index_t dequeue() {
+        std::pop_heap(queue.begin(), queue.end(), [&](index_t a, index_t b) { return later(a, b); });
+        auto i = queue.back();
+        queue.pop_back();
+        return i;
     }
 
     void stop() {
@@ -799,27 +907,50 @@ class replay_scheduler {
     }
 
     void worker() {
-        replay_lookups lookups;
-        flet<replay_lookups *> scope(g_replay_lookups, &lookups);
+        // All snapshots belong to the single chain of environments that the publisher extends.
+        closed_cache closed(false);
+        scope_lparams_cache lparams(8192);
+        indices batch, done;
         std::unique_lock<std::mutex> guard(lock);
+        auto report = [&] {
+            completed.insert(completed.end(), done.begin(), done.end());
+            done.clear();
+            result.notify_one();
+        };
         for (;;) {
-            work.wait(guard, [&] { return stopped || !queue.empty(); });
+            if (!stopped && queue.empty()) {
+                ++waiting;
+                work.wait(guard, [&] { return stopped || !queue.empty(); });
+                --waiting;
+            }
             if (stopped) return;
-            index_t i = queue.front();
-            queue.pop_front();
+            size_t limit = std::min(max_batch, queue.size() / (2 * workers));
+            uint64_t cost = 0;
+            batch.clear();
+            do {
+                batch.push_back(dequeue());
+                cost += graph.cost[batch.back()];
+            } while (batch.size() < limit && cost < max_batch_cost);
             environment pre = published;
             guard.unlock();
-            lookups.snapshot = pre.raw();
-            verify_constant(pre, graph.decls[i]);
+            for (auto i : batch) {
+                // Do not sit on results that could give an idle worker something to do.
+                if (!done.empty() && waiting.load(std::memory_order_relaxed)) {
+                    guard.lock();
+                    report();
+                    guard.unlock();
+                }
+                verify_constant(pre, graph.decls[i], closed);
+                done.push_back(i);
+            }
             guard.lock();
-            completed.push_back(i);
-            result.notify_one();
+            report();
         }
     }
 
     void publish() {
         size_t remaining = graph.nodes;
-        indices batch;
+        indices batch, next;
         while (remaining) {
             {
                 std::unique_lock<std::mutex> guard(lock);
@@ -842,12 +973,17 @@ class replay_scheduler {
                 batch.push_back(i);
             }
             mark_mt(env.raw());
-            std::lock_guard<std::mutex> guard(lock);
-            published = std::move(env);
             remaining -= batch.size();
+            next.clear();
             for (auto i : batch)
-                graph.successors(i, [&](index_t j) { if (!--graph.pending[j]) enqueue(j); });
-            if (!queue.empty()) work.notify_all();
+                graph.successors(i, [&](index_t j) { if (!--graph.pending[j]) next.push_back(j); });
+            std::lock_guard<std::mutex> guard(lock);
+            std::swap(published, env);
+            for (auto i : next) enqueue(i);
+            if (size_t idle = waiting) {
+                if (queue.size() >= idle) work.notify_all();
+                else for (size_t i = 0; i < queue.size(); ++i) work.notify_one();
+            }
         }
     }
 
@@ -858,6 +994,7 @@ public:
     }
 
     environment check(size_t threads) {
+        workers = threads;
         replay_workers(threads + 1, [&](size_t t) {
             try {
                 if (t) worker();

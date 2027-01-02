@@ -33,6 +33,7 @@ static std::string g_sinter_path;
 static bool g_sinter_trace = false;
 static unsigned g_sinter_fuel = 512;
 static unsigned g_sinter_open_fuel = 16384;
+static unsigned g_sinter_nat_fuel = 65536;
 static name * g_eager_reduce = nullptr;
 /* Upper bound (in bytes) on the numerals the kernel computes while reducing `Nat`
    literals (see `reduce_nat`). Protects the kernel from spending unbounded memory
@@ -84,6 +85,17 @@ extern "C" LEAN_EXPORT uint8_t lean_sinter_meta_tick(b_obj_arg state) {
 
 extern "C" LEAN_EXPORT obj_res lean_sinter_meta_end() {
     g_meta_owner = nullptr;
+    return box(0);
+}
+
+extern "C" LEAN_EXPORT uint8_t lean_sinter_meta_env_check(
+        b_obj_arg map1, b_obj_arg extra, uint8_t flags, b_obj_arg cinfo) {
+    return sinter::meta_env_check(map1, extra, flags, cinfo);
+}
+
+extern "C" LEAN_EXPORT obj_res lean_sinter_meta_env_record(
+        b_obj_arg map1, b_obj_arg extra, uint8_t flags, b_obj_arg cinfos, uint8_t val) {
+    sinter::meta_env_record(map1, extra, flags, cinfos, val);
     return box(0);
 }
 
@@ -180,9 +192,30 @@ expr type_checker::infer_fvar(expr const & e) {
 // Head inspection, recursor reduction and unfolding frequently look up the
 // same constant in succession. A hit borrows the slot until the next lookup.
 optional<constant_info> const & type_checker::find_constant(name const & n) const {
+    auto p = reinterpret_cast<uintptr_t>(n.raw()) >> 3;
+    auto & ref = m_st->m_constant_refs[(p ^ (p >> 8)) % std::size(m_st->m_constant_refs)];
+    // The entry owns its name, so the address cannot have been reused.
+    if (ref.m_info && ref.m_name.raw() == n.raw()) return ref.m_info;
     auto & slot = m_st->m_constants[n.hash() % std::size(m_st->m_constants)];
-    if (!slot || slot->get_name() != n) slot = env().find(n);
-    return slot;
+    if (!slot || slot->get_name() != n) {
+        auto * closed = m_st->m_closed;
+        if (auto hit = closed ? closed->m_constants.find(n) : nullptr) {
+            slot = *hit;
+        } else {
+            slot = env().find(n);
+            if (slot && closed) closed->insert(closed->m_constants, n, *slot);
+        }
+    }
+    if (!slot) return slot;
+    ref.m_name = n;
+    ref.m_info = slot;
+    return ref.m_info;
+}
+
+constant_info const & type_checker::get_constant(name const & n) const {
+    auto const & info = find_constant(n);
+    if (!info) throw unknown_constant_exception(env(), n);
+    return *info;
 }
 
 expr type_checker::infer_constant(expr const & e, bool infer_only) {
@@ -208,7 +241,14 @@ expr type_checker::infer_constant(expr const & e, bool infer_only) {
             check_level(l);
         }
     }
-    return instantiate_type_lparams(info, ls);
+    if (is_nil(ls)) return info.get_type();
+    // `infer_type_core` has already looked when only inferring.
+    auto * closed = closed_cache_for(e);
+    if (closed && !infer_only)
+        if (auto hit = closed->m_infer_type.find(e)) return *hit;
+    expr r = instantiate_type_lparams(info, ls);
+    if (closed && !infer_only) closed->insert(closed->m_infer_type, e, r);
+    return r;
 }
 
 expr type_checker::infer_lambda(expr const & _e, bool infer_only) {
@@ -263,6 +303,32 @@ static bool is_eager_reduce(expr const & e) {
 // arguments in de Bruijn order without retaining or reversing them.
 class app_spine {
     buffer<object *> m_args;
+    static bool matches(expr const & e, expr const & t, unsigned offset, size_t n, object * const * subst,
+                        unsigned & fuel) {
+        if (get_loose_bvar_range(e) <= offset)
+            return is_eqp(e, t) || (hash(e) == hash(t) && e == t);
+        if (is_bvar(e)) {
+            size_t i = get_loose_bvar_range(e) - 1 - offset;
+            if (i >= n) return false;
+            expr const & v = TO_REF(expr, subst[i]);
+            return is_eqp(v, t) || (hash(v) == hash(t) && v == t);
+        }
+        if (e.kind() != t.kind() || !fuel) return false;
+        --fuel;
+        switch (e.kind()) {
+        case expr_kind::App:
+            return matches(app_fn(e), app_fn(t), offset, n, subst, fuel) &&
+                matches(app_arg(e), app_arg(t), offset, n, subst, fuel);
+        case expr_kind::Pi: case expr_kind::Lambda:
+            return matches(binding_domain(e), binding_domain(t), offset, n, subst, fuel) &&
+                matches(binding_body(e), binding_body(t), offset + 1, n, subst, fuel);
+        case expr_kind::Proj:
+            return proj_idx(e) == proj_idx(t) && proj_sname(e) == proj_sname(t) &&
+                matches(proj_expr(e), proj_expr(t), offset, n, subst, fuel);
+        default:
+            return false;
+        }
+    }
 public:
     size_t size() const { return m_args.size(); }
     expr const & arg(size_t i) const { return TO_REF(expr, m_args[size() - i - 1]); }
@@ -278,6 +344,14 @@ public:
     expr subst(expr const & e, size_t start, size_t end) const {
         lean_assert(start <= end && end <= size());
         return instantiate_borrowed(e, end - start, m_args.data() + (size() - end));
+    }
+    /* Whether `t == subst(e, start, end)`, without building the right hand side. The walk does not
+       memoize shared subterms of `e`, so it gives up once `fuel` runs out. A negative answer is
+       therefore inconclusive. The arguments and `t` have no loose variables. */
+    bool matches(expr const & e, expr const & t, size_t start, size_t end) const {
+        lean_assert(start <= end && end <= size());
+        unsigned fuel = 64;
+        return matches(e, t, 0, end - start, m_args.data() + (size() - end), fuel);
     }
     expr apply(expr f, size_t start = 0) const {
         for (size_t i = start; i < size(); ++i)
@@ -308,12 +382,15 @@ expr type_checker::infer_app(expr const & e, bool infer_only) {
         }
         if (!infer_only) {
             auto const & domain = binding_domain(f_type);
-            expr d_type = has_loose_bvars(domain) ? args.subst(domain, j, i) : domain;
             expr a_type = infer_type_core(args.arg(i), false);
-            flet<bool> scope(m_eager_reduce, m_eager_reduce || is_eager_reduce(args.arg(i)));
-            if (!is_def_eq(a_type, d_type)) {
-                expr pi = args.subst(f_type, j, i);
-                throw app_type_mismatch_exception(env(), m_lctx, app_prefix(e, args.size() - 1 - i), pi, a_type);
+            // Most arguments have literally the expected type.
+            if (!args.matches(domain, a_type, j, i)) {
+                expr d_type = has_loose_bvars(domain) ? args.subst(domain, j, i) : domain;
+                flet<bool> scope(m_eager_reduce, m_eager_reduce || is_eager_reduce(args.arg(i)));
+                if (!is_def_eq(a_type, d_type)) {
+                    expr pi = args.subst(f_type, j, i);
+                    throw app_type_mismatch_exception(env(), m_lctx, app_prefix(e, args.size() - 1 - i), pi, a_type);
+                }
             }
         }
         f_type = binding_body(f_type);
@@ -365,14 +442,14 @@ expr type_checker::infer_proj(expr const & e, bool infer_only) {
     name const & I_name  = const_name(I);
     if (I_name != proj_sname(e))
         throw invalid_proj_exception(env(), m_lctx, e);
-    constant_info I_info = env().get(I_name);
+    constant_info I_info = get_constant(I_name);
     if (!I_info.is_inductive())
         throw invalid_proj_exception(env(), m_lctx, e);
     inductive_val I_val = I_info.to_inductive_val();
     if (length(I_val.get_cnstrs()) != 1 || args.size() != I_val.get_nparams() + I_val.get_nindices())
         throw invalid_proj_exception(env(), m_lctx, e);
 
-    constant_info c_info = env().get(head(I_val.get_cnstrs()));
+    constant_info c_info = get_constant(head(I_val.get_cnstrs()));
     expr r = instantiate_type_lparams(c_info, const_levels(I));
     for (size_t i = 0; i < I_val.get_nparams(); i++) {
         lean_assert(i < args.size());
@@ -439,6 +516,14 @@ expr type_checker::infer_type_core(expr const & e, bool infer_only) {
 
     if (auto hit = m_st->m_infer_type[infer_only].find(e))
         return *hit;
+    auto * closed = infer_only && e.kind() > expr_kind::Sort ? closed_cache_for(e) : nullptr;
+    if (closed) {
+        if (auto hit = closed->m_infer_type.find(e)) {
+            expr r = *hit;
+            m_st->m_infer_type[true].insert(e, r);
+            return r;
+        }
+    }
 
     expr r;
     switch (e.kind()) {
@@ -461,6 +546,7 @@ expr type_checker::infer_type_core(expr const & e, bool infer_only) {
     }
 
     m_st->m_infer_type[infer_only].insert(e, r);
+    if (closed) closed->insert(closed->m_infer_type, e, r);
     return r;
 }
 
@@ -485,12 +571,20 @@ expr type_checker::ensure_sort(expr const & e, expr const & s) {
 /** \brief Return true iff \c e is a proposition */
 bool type_checker::is_prop(expr const & e) {
     if (auto hit = m_st->m_is_prop.find(e)) return *hit;
+    auto * closed = has_param_univ(e) ? nullptr : closed_cache_for(e);
+    if (closed) {
+        if (auto hit = closed->m_is_prop.find(e)) {
+            m_st->m_is_prop.insert(e, *hit);
+            return *hit;
+        }
+    }
     expr s = ensure_sort(infer_type(e));
     // The level must be tested for zero up to normalization: `imax 1 0` denotes `Prop` without
     // being syntactically `zero`. Comparing `s` against `Prop` syntactically instead would let
     // `infer_proj` extract non-proof data out of a proof, contradicting proof irrelevance.
     bool result = normalizes_to_zero(sort_level(s));
     m_st->m_is_prop.insert(e, result);
+    if (closed) closed->insert(closed->m_is_prop, e, result);
     return result;
 }
 
@@ -502,7 +596,8 @@ optional<expr> type_checker::reduce_recursor(expr const & e, bool cheap_rec, boo
             return r;
         }
     }
-    if (optional<expr> r = inductive_reduce_rec(env(), e,
+    auto find = [&](name const & n) -> optional<constant_info> const & { return find_constant(n); };
+    if (optional<expr> r = inductive_reduce_rec(env(), find, e,
                                                 [&](expr const & e) { return cheap_rec ? whnf_core(e, cheap_rec, cheap_proj) : whnf(e); },
                                                 [&](expr const & e) { return infer(e); },
                                                 [&](expr const & e1, expr const & e2) { return is_def_eq(e1, e2); },
@@ -530,7 +625,7 @@ optional<expr> type_checker::reduce_proj_core(expr c, name const & sname, size_t
     expr const & mk = args.collect(c);
     if (!is_constant(mk))
         return none_expr();
-    constant_info mk_info = env().get(const_name(mk));
+    constant_info const & mk_info = get_constant(const_name(mk));
     if (!mk_info.is_constructor())
         return none_expr();
     constructor_val mk_val = mk_info.to_constructor_val();
@@ -680,7 +775,10 @@ optional<expr> type_checker::unfold_definition_core(expr const & e) {
             if (len > 0) {
                 if (auto hit = m_st->m_unfold.find(e))
                     return some_expr(*hit);
-                expr result = instantiate_value_lparams(*d, us);
+                auto * closed = closed_cache_for(e);
+                auto hit = closed ? closed->m_unfold.find(e) : nullptr;
+                expr result = hit ? *hit : instantiate_value_lparams(*d, us);
+                if (closed && !hit) closed->insert(closed->m_unfold, e, result);
                 m_st->m_unfold.insert(e, result);
                 return some_expr(result);
             } else {
@@ -830,18 +928,28 @@ expr type_checker::whnf(expr const & e) {
     // check cache
     if (auto hit = m_st->m_whnf.find(e))
         return *hit;
+    auto * closed = closed_cache_for(e);
+    if (closed) {
+        if (auto hit = closed->m_whnf.find(e)) {
+            expr r = *hit;
+            m_st->m_whnf.insert(e, r);
+            return r;
+        }
+    }
 
     expr t = e;
     while (true) {
         expr t1 = whnf_core(t);
         if (auto v = reduce_nat(t1)) {
             m_st->m_whnf.insert(e, *v);
+            if (closed) closed->insert(closed->m_whnf, e, *v);
             return *v;
         } else if (auto next_t = unfold_definition(t1)) {
             t = *next_t;
         } else {
             auto r = t1;
             m_st->m_whnf.insert(e, r);
+            if (closed) closed->insert(closed->m_whnf, e, r);
             return r;
         }
     }
@@ -964,10 +1072,10 @@ bool type_checker::try_eta_struct_core(expr const & t_, expr const & s_) {
     expr s = s_;
     expr sf = get_app_fn(s);
     if (!is_constant(sf)) return false;
-    constant_info sf_info = env().get(const_name(sf));
+    constant_info sf_info = get_constant(const_name(sf));
     if (!sf_info.is_constructor()) return false;
     constructor_val sf_val = sf_info.to_constructor_val();
-    if (!is_non_rec_structure(env(), sf_val.get_induct())) return false;
+    if (!is_non_rec_structure(find_constant(sf_val.get_induct()))) return false;
     expr t_type = infer_type(t);
     expr s_type = infer_type(s);
     if (!is_def_eq(t_type,s_type)) return false;
@@ -1038,11 +1146,15 @@ void type_checker::cache_failure(expr const & t, expr const & s) {
 }
 
 bool type_checker::succeeded_before(expr const & t, expr const & s) const {
-    return m_st->m_success.contains(t, s);
+    if (m_st->m_success.contains(t, s)) return true;
+    auto * closed = closed_cache::accepts(t) ? closed_cache_for(s) : nullptr;
+    return closed && closed->m_success.contains(t, s);
 }
 
 void type_checker::cache_success(expr const & t, expr const & s) {
     m_st->m_success.insert(t, s);
+    if (auto * closed = closed_cache::accepts(t) ? closed_cache_for(s) : nullptr)
+        closed->insert(closed->m_success, t, s);
 }
 
 /**
@@ -1222,10 +1334,10 @@ lbool type_checker::try_string_lit_expansion(expr const & t, expr const & s) {
 bool type_checker::is_def_eq_unit_like(expr const & t, expr const & s) {
     expr t_type = whnf(infer_type(t));
     expr I = get_app_fn(t_type);
-    if (!is_constant(I) || !is_non_rec_structure(env(), const_name(I)))
+    if (!is_constant(I) || !is_non_rec_structure(find_constant(const_name(I))))
         return false;
-    name ctor_name = head(env().get(const_name(I)).to_inductive_val().get_cnstrs());
-    constructor_val ctor_val = env().get(ctor_name).to_constructor_val();
+    name ctor_name = head(get_constant(const_name(I)).to_inductive_val().get_cnstrs());
+    constructor_val ctor_val = get_constant(ctor_name).to_constructor_val();
     if (ctor_val.get_nfields() != 0)
         return false;
     return is_def_eq_core(t_type, infer_type(s));
@@ -1243,7 +1355,8 @@ bool type_checker::is_def_eq_core(expr const & t, expr const & s) {
             (const_name(e) == *g_bool_true || const_name(e) == *g_bool_false);
     };
     bool right = literal(s);
-    bool enabled = !g_sinter_path.empty() && !sinter::in_stock && !sinter::fuel;
+    bool available = !g_sinter_path.empty() && !sinter::in_stock;
+    bool enabled = available && !sinter::fuel;
     bool closed_bool = enabled && (right || literal(t)) && sinter::ground(right ? t : s);
     // Avoid probing enclosing Eq types, constructors and rigid heads.
     // Let ordinary congruence reach their potentially expensive arguments.
@@ -1253,7 +1366,38 @@ bool type_checker::is_def_eq_core(expr const & t, expr const & s) {
         auto const & d = find_constant(const_name(h));
         return d && (d->is_definition() || d->is_recursor());
     };
-    if (enabled && !closed_bool &&
+    // A computed index, size or field compared with its value. Charge it to a budget of its own,
+    // even inside an open comparison: compiling it beats quoting the whole enclosing pair.
+    auto is_closed_nat = [&](expr const & e) {
+        return is_nat_lit_ext(e) || (reducible(e) && is_constant(infer_type(e), name("Nat")));
+    };
+    if (available && !sinter::in_nat && !closed_bool && sinter::ground(t) && sinter::ground(s) &&
+        is_closed_nat(t) && is_closed_nat(s)) {
+        try {
+            unsigned left = g_sinter_nat_fuel;
+            flet<unsigned *> bounded(sinter::fuel, &left);
+            flet<bool> local(sinter::in_nat, true);
+            return is_def_eq_core(t, s);
+        } catch (sinter::exhausted const &) {
+            int bit = -1;
+            {
+                flet<bool> disable(sinter::in_stock, true);
+                flet<unsigned *> unbounded(sinter::fuel, nullptr);
+                try {
+                    if (sinter::decides_nat(env()))
+                        bit = sinter::reduce(env(), mk_app(*g_nat_beq, t, s), g_sinter_path.c_str(), g_sinter_trace);
+                } catch (kernel_exception const &) {
+                    // A failed equation check cannot establish conversion.
+                }
+            }
+            if (g_sinter_trace) std::fprintf(stderr, "sinter: nat pair=%d\n", bit);
+            if (bit >= 0) return bit == 1;
+            // Finish here, charging an enclosing comparison if there is one.
+            flet<bool> disable(sinter::in_stock, true);
+            return is_def_eq_core(t, s);
+        }
+    }
+    if (enabled && !sinter::no_open && !closed_bool &&
         !has_mvar(t) && !has_mvar(s) && !has_loose_bvars(t) && !has_loose_bvars(s) &&
         (reducible(t) || reducible(s))) {
         try {
@@ -1263,9 +1407,9 @@ bool type_checker::is_def_eq_core(expr const & t, expr const & s) {
             // expands large definitions in otherwise cheap comparisons.
             return is_def_eq_core(t, s);
         } catch (sinter::exhausted const &) {
-            flet<bool> disable(sinter::in_stock,true);
             int answer = -1;
             try {
+                flet<bool> disable(sinter::in_stock,true);
                 answer = sinter::reduce(env(),t,g_sinter_path.c_str(),g_sinter_trace,&s,&m_lctx);
             } catch (kernel_exception const &) {
                 // A failed equation check cannot establish conversion.
@@ -1273,6 +1417,7 @@ bool type_checker::is_def_eq_core(expr const & t, expr const & s) {
             // Pair replies establish conversion only, never a WHNF.
             if (answer >= 0) return answer == 1;
             if (g_sinter_trace) std::fprintf(stderr,"sinter: open fallback\n");
+            flet<bool> local(sinter::no_open,true);
             return is_def_eq_core(t, s);
         }
     }
@@ -1423,17 +1568,24 @@ void initialize_type_checker() {
         if (g_sinter_path.empty() && g_sinter_trace)
             std::fprintf(stderr, "sinter: refusing unbundled worker\n");
     }
-    auto budget = [](unsigned steps) {
-        return static_cast<unsigned>(std::min<size_t>(65536, read_nat_size_env("LEAN_SINTER_FUEL", steps)));
+    auto budget = [](char const * specific, unsigned steps) {
+        size_t fallback = read_nat_size_env("LEAN_SINTER_FUEL", steps);
+        size_t value = read_nat_size_env(specific, fallback);
+        return static_cast<unsigned>(std::min<size_t>(65536, value));
     };
-    g_sinter_fuel = budget(512);
+    // Lake builds check many small closed kernel terms; raise only the closed
+    // kernel default under Lake without starving open or Meta conversion probes.
+    unsigned kernel_default = getenv("LEAN_SINTER_LAKE") != nullptr ? 65536 : 512;
+    g_sinter_fuel = budget("LEAN_SINTER_KERNEL_FUEL", kernel_default);
     // Open comparisons include many ordinary congruence checks. Quoting
     // them too early costs more than completing them locally.
-    g_sinter_open_fuel = budget(16384);
+    g_sinter_open_fuel = budget("LEAN_SINTER_OPEN_FUEL", 16384);
+    // About the cost of one round trip to the worker.
+    g_sinter_nat_fuel = budget("LEAN_SINTER_NAT_FUEL", 65536);
     char const * meta = getenv("LEAN_SINTER_META");
     g_sinter_meta = !g_sinter_path.empty() && (!meta || std::string(meta) != "off");
-    g_meta_bool_fuel = budget(8192);
-    g_meta_pair_fuel = budget(4096);
+    g_meta_bool_fuel = budget("LEAN_SINTER_META_BOOL_FUEL", 8192);
+    g_meta_pair_fuel = budget("LEAN_SINTER_META_PAIR_FUEL", 4096);
 #endif
     g_eager_reduce = new name{"eagerReduce"};
     g_dont_care    = new_persistent_expr_const("dontcare");
