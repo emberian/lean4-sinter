@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check installed source selection, cached-route identity, and ordinary fallback.
+# Check the opt-in source planner, cached-route identity, and the direct default.
 set -euo pipefail
 lake=${LAKE:-lake}
 root=$("$lake" env lean --print-prefix)
@@ -7,7 +7,8 @@ root=$("$lake" env lean --print-prefix)
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 cd "$dir"
-unset LEAN_SINTER_WORKER LAKE_SINTER_BACKEND LAKE_SINTER_PLANNER
+unset LEAN_SINTER_WORKER LAKE_SINTER_BACKEND
+export LAKE_SINTER_PLANNER=1
 cat > lakefile.toml <<'TOML'
 name = "demo"
 [[lean_lib]]
@@ -34,9 +35,10 @@ grep -F 'sinter-optimize selected sinterOptimized' auto.log || { tail -30 auto.l
 test "$("$exe" 3)" = 178
 "$lake" build demo --no-build
 objcopy -j .text -O binary "$exe" automatic
-LAKE_SINTER_PLANNER=off "$lake" -v build demo >direct.log 2>&1
+env -u LAKE_SINTER_PLANNER "$lake" -v build demo >direct.log 2>&1
 test "$("$exe" 3)" = 178
 grep -q 'compile-olean' direct.log
+if grep -q 'sinter-optimize' direct.log; then echo "default build ran the planner"; exit 1; fi
 objcopy -j .text -O binary "$exe" original
 if cmp -s original automatic; then echo "no machine-code change"; exit 1; fi
 "$lake" -v build demo >recheck.log 2>&1

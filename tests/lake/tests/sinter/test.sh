@@ -120,7 +120,15 @@ WORKER
   chmod +x worker
   export LEAN_SINTER_WORKER="$PWD/worker"
   exe=.lake/build/bin/separate
+  # Fresh builds with no cached `.sinter.o` artifacts go straight to compile-olean.
   test_run build separate
+  test_cmd_out whole "$exe"
+  test_exp "$(grep -c '^compile-mod ' calls)" -eq 0
+  test_exp "$(grep -c '^compile-olean ' calls)" -eq 1
+  : > calls
+  rm -f "$exe" "$exe.trace"
+
+  LAKE_SINTER_SEPARATE=on test_run build separate
   test_cmd_out linked "$exe"
   test_exp -s .lake/build/ir/Lib/Base.sinter.o.trace
   test_exp "$(grep -c '^compile-mod ' calls)" -eq 3
@@ -128,7 +136,7 @@ WORKER
   test_run build separate
   test_exp "$(wc -l < calls)" -eq 4
 
-  # Only Main changes. Both imported objects must be reused.
+  # Only Main changes. Cached `.sinter.o` artifacts enable default incremental link-mods.
   sed_i 's/pure 42/pure 43/' Main.lean
   test_run build separate
   test_exp "$(grep -c '^compile-mod ' calls)" -eq 4
@@ -272,7 +280,7 @@ WORKER
   mv next worker
   echo 'def hello := "five"' > Hello.lean
   expect five
-  grep -q '^link-mods$' retries
+  grep -Eq '^(link-mods|compile-olean)$' retries
   [[ $(grep -c '^sinter-zygote: mapped ' batch.log) -eq 1 ]]
   exec {input}>&-
   status=0

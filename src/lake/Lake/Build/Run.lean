@@ -556,9 +556,14 @@ public def Workspace.runBuild
         withBuildService worker #["decide-daemon", "--socket", socket.toString] #[] act
       else act false
     withDaemon fun started => do
-      -- Pay the native decision startup cost only for larger reductions.
-      -- The compiler reads this once during kernel initialization.
-      let fuel := (← IO.getEnv "LEAN_SINTER_FUEL").getD "65536"
+      -- Pay the native decision startup cost only for larger closed kernel reductions.
+      -- Keep LEAN_SINTER_FUEL unset unless explicitly requested by the caller so
+      -- open kernel and Lean.Meta conversion probes retain their responsive defaults.
+      let fuelEnv : Array (String × Option String) :=
+        match ← IO.getEnv "LEAN_SINTER_KERNEL_FUEL", ← IO.getEnv "LEAN_SINTER_FUEL" with
+        | some k, _ => #[("LEAN_SINTER_KERNEL_FUEL", some k)]
+        | none, some f => #[("LEAN_SINTER_FUEL", some f)]
+        | none, none => #[("LEAN_SINTER_KERNEL_FUEL", some "65536")]
       let withCompiler := fun (act : Bool → IO α) =>
         if zygote then do
           -- "auto" admits repeated headers, "on" also retains first uses, and
@@ -566,8 +571,8 @@ public def Workspace.runBuild
           let mode := (← IO.getEnv "LAKE_SINTER_CHECKPOINTS").getD "auto"
           withBuildService install.lean
             #["--sinter-zygote", jobs.toString, "--preload-imports", "Init"]
-            #[("LEAN_PATH", ws.leanPath.toString), ("LAKE_SINTER_CHECKPOINTS", mode),
-              ("LEAN_SINTER_FUEL", fuel)] act cache?
+            (#[("LEAN_PATH", some ws.leanPath.toString), ("LAKE_SINTER_CHECKPOINTS", some mode)] ++ fuelEnv)
+            act cache?
         else act false
       withCompiler fun ready => do
         unless started || ready do return ← ws.runBuildCore build cfg
@@ -575,7 +580,9 @@ public def Workspace.runBuild
         -- Lake process must never see each other's launchers.
         let launcher := dir / "lean"
         let exportSocket := if started then s!"export LEAN_SINTER_SOCKET={shellArg socket}\n" else ""
-        let exportFuel := if ready then "export LEAN_SINTER_FUEL=${LEAN_SINTER_FUEL-65536}\n" else ""
+        let exportFuel := if ready then
+          "if [ -z \"${LEAN_SINTER_KERNEL_FUEL+x}\" ] && [ -z \"${LEAN_SINTER_FUEL+x}\" ]; then export LEAN_SINTER_KERNEL_FUEL=65536; fi\n"
+        else ""
         let clientArgs := if ready then s!"{shellArg client} {shellArg jobs} " else ""
         IO.FS.writeFile launcher s!"#!/bin/sh\n{exportSocket}{exportFuel}exec {clientArgs}{shellArg install.lean} \"$@\"\n"
         IO.setAccessRights launcher {user := {read := true, write := cache?.isSome, execution := true}}

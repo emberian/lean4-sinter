@@ -40,9 +40,13 @@ private def sinterWorker? : FetchM (Option FilePath) := do
   if worker.isAbsolute && (← worker.pathExists) then return some worker
   return none
 
--- Fetching several executable targets must not start one speculative
--- process per target. Others take the existing synchronous path.
-private initialize preloadActive : Std.Mutex Bool ← Std.Mutex.new false
+private def sinterJobs : IO Nat := do
+  let threads := (← IO.getEnv "LEAN_NUM_THREADS").bind String.toNat?
+  return max 1 (threads.getD (System.Platform.Internal.getHardwareConcurrency ()).toNat)
+
+-- Allow bounded concurrent speculative planner preloads so multi-executable
+-- builds overlap without spawning an unbounded number of planner processes.
+private initialize preloadSlots : Std.Mutex Nat ← Std.Mutex.new 0
 
 /-- The optional planner's input belongs to
     the job, so dropping the job closes the pipe and cancels the wait.
@@ -50,34 +54,45 @@ private initialize preloadActive : Std.Mutex Bool ← Std.Mutex.new false
 private structure PlannerStart where
   input : IO.FS.Handle
   ready : Task (Except IO.Error String)
+  miss : Task (Option Bool)
   result : Task (Except IO.Error IO.Process.Output)
 
 private def startPlanner? (planner : FilePath) : FetchM (Option PlannerStart) := do
   let env := #[("LEAN_PATH", some (← getLeanPath).toString),
     ("LEAN_SYSROOT", some (← getLeanSysroot).toString)]
-  if ← preloadActive.atomically (modifyGet fun busy => (busy,true)) then return none
+  let limit := min 4 (max 2 ((← sinterJobs) / 2))
+  let acquired ← preloadSlots.atomically (modifyGet fun active =>
+    if active ≥ limit then (false, active) else (true, active + 1))
+  unless acquired do return none
   let .ok child ← (IO.Process.spawn {
     cmd := planner.toString, args := #["--await-lake"], stdin := .piped,
     stdout := .piped, stderr := .piped, env }).toBaseIO
-    | preloadActive.atomically (set false)
+    | preloadSlots.atomically (modify (· - 1))
       return none
   let (input,child) ← child.takeStdin
   let ready ← IO.asTask (prio := .dedicated) child.stdout.getLine
+  let miss : IO.Promise Bool ← IO.Promise.new
   let result ← IO.asTask (prio := .dedicated) do try
     let out ← IO.asTask (prio := .dedicated) do
       discard <| IO.ofExcept ready.get
-      child.stdout.readToEnd
+      let first ← child.stdout.getLine
+      miss.resolve (first == "SINTER_LAKE_MISS 1\n")
+      return first ++ (← child.stdout.readToEnd)
     let err ← child.stderr.readToEnd.toBaseIO
     let status ← child.wait
     return (⟨status,← IO.ofExcept out.get,← IO.ofExcept err⟩ : IO.Process.Output)
   finally
-    preloadActive.atomically (set false)
-  return some ⟨input,ready,result⟩
+    preloadSlots.atomically (modify (· - 1))
+  return some ⟨input,ready,miss.result?,result⟩
 
 private def PlannerStart.call (s : PlannerStart) (args : Array String) : IO IO.Process.Output := do
   s.input.putStrLn (Lean.toJson args).compress
   s.input.flush
-  IO.ofExcept s.result.get
+  -- Only a negative response is final before exit. Every successful
+  -- plan still needs an exit status and a completed executable.
+  if (← IO.wait s.miss) == some true then
+    return ⟨1,"","optimization failed · search produced no checked replacement"⟩
+  IO.ofExcept (← IO.wait s.result)
 
 private structure SinterPlanner where
   started : Option PlannerStart
@@ -85,8 +100,10 @@ private structure SinterPlanner where
   binary : Job Hash
   modules : Job Hash
 
+/-- Executables go straight to `sinterc`. `LAKE_SINTER_PLANNER=on` (or `1`)
+    runs the `Lean.Meta` source search in front of it. -/
 private def sinterPlanner? (worker : FilePath) (early : Bool) : FetchM (Option SinterPlanner) := do
-  if (← IO.getEnv "LAKE_SINTER_PLANNER") == some "off" then return none
+  unless (← IO.getEnv "LAKE_SINTER_PLANNER").any (["on", "1"].contains ·) do return none
   let providers := (← getLeanSysroot) / "providers"
   let bundled := providers / "bin" / "sinterc"
   let planner := providers / "bin" / "sinter-optimize"
@@ -95,10 +112,6 @@ private def sinterPlanner? (worker : FilePath) (early : Bool) : FetchM (Option S
   unless (← IO.FS.realPath worker) == (← IO.FS.realPath bundled) do return none
   let started ← if early then startPlanner? planner else pure none
   return some ⟨started, planner, ← sinterWorkerHash planner, ← sinterWorkerHash identity⟩
-
-private def sinterJobs : IO Nat := do
-  let threads := (← IO.getEnv "LEAN_NUM_THREADS").bind String.toNat?
-  return max 1 (threads.getD (System.Platform.Internal.getHardwareConcurrency ()).toNat)
 
 private def LeanExe.planSinter (started : Option PlannerStart) (self : LeanExe) (planner worker : FilePath)
     (inputs : Array FilePath) (output : FilePath) (ffiArgs : Array String) : JobM Bool := do
@@ -186,6 +199,18 @@ private def LeanExe.sinterLinkArgs (self : LeanExe) (libs : Array FilePath) :
     args := args ++ #["--link-lib",file.toString]
   return some args
 
+private def wantSeparateMods (mods : Array Module) : IO Bool := do
+  match ← IO.getEnv "LAKE_SINTER_SEPARATE" with
+  | some "on" => return true
+  | some "off" => return false
+  | _ =>
+    -- Skip per-module object compilation on fresh builds where no cached
+    -- `.sinter.o` artifacts exist on disk, going directly to catalog-backed
+    -- whole-program `compile-olean`. One object is enough to stay incremental:
+    -- a new module or one that was refused before has none yet.
+    if mods.size ≤ 1 then return false
+    mods.anyM fun m => (m.irPath "sinter.o").pathExists
+
 private def LeanExe.linkSinterMods (self : LeanExe) (worker : FilePath) (hash : Hash)
     (mods : Array Module) (tmp : FilePath) : JobM Bool := do
   let jobs ← mods.mapM fun m => m.sinterO.fetch
@@ -239,7 +264,9 @@ private def LeanExe.trySinter (self : LeanExe) (worker : FilePath) (workerJob : 
       | some plan => self.planSinter plan.started plan.path worker inputs planned ffiArgs
       | none => pure false
     -- link-mods has a static x86-64 process ABI and no external libraries.
-    let separate ← if !selected && ffiArgs == #["--allow-ffi"] then
+    -- Only take it when existing `.sinter.o` caches make incremental linking
+    -- profitable, or when `LAKE_SINTER_SEPARATE=on` is requested.
+    let separate ← if !selected && ffiArgs == #["--allow-ffi"] && (← wantSeparateMods mods) then
         self.linkSinterMods worker hash mods linked
       else pure false
     unless selected || separate do
