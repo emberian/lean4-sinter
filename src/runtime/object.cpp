@@ -264,9 +264,18 @@ extern "C" LEAN_EXPORT size_t lean_object_data_byte_size(lean_object * o) {
     }
 }
 
+static inline void free_small_object(lean_object * o) {
+#ifdef LEAN_MIMALLOC
+    lean_free_small_object_core(o);
+#else
+    lean_free_small_object(o);
+#endif
+}
+
 extern "C" LEAN_EXPORT void lean_dealloc(void * o, size_t sz) {
 #ifdef LEAN_MIMALLOC
-    mi_free_size(o, sz);
+    (void)sz;
+    lean_free_small_object_core((lean_object *)o);
 #else
     free_sized(o, sz);
 #endif
@@ -278,8 +287,8 @@ extern "C" LEAN_EXPORT void lean_free_object(lean_object * o) {
     case LeanScalarArray: return lean_dealloc(o, lean_sarray_byte_size(o));
     case LeanString:      return lean_dealloc(o, lean_string_byte_size(o));
     case LeanClosure:     return lean_dealloc(o, lean_closure_byte_size(o));
-    case LeanMPZ:         to_mpz(o)->m_value.~mpz(); return lean_free_small_object(o);
-    default:              return lean_free_small_object(o);
+    case LeanMPZ:         to_mpz(o)->m_value.~mpz(); return free_small_object(o);
+    default:              return free_small_object(o);
     }
 }
 
@@ -406,16 +415,16 @@ static object * lean_del_core_other(object * o, uint8 tag, object * todo) {
         break;
     case LeanMPZ:
         to_mpz(o)->m_value.~mpz();
-        lean_free_small_object(o);
+        free_small_object(o);
         break;
     case LeanThunk:
         if (object * c = lean_to_thunk(o)->m_closure) dec(c, todo);
         if (object * v = lean_to_thunk(o)->m_value) dec(v, todo);
-        lean_free_small_object(o);
+        free_small_object(o);
         break;
     case LeanRef:
         if (object * v = lean_to_ref(o)->m_value) dec(v, todo);
-        lean_free_small_object(o);
+        free_small_object(o);
         break;
     case LeanTask:
         deactivate_task(lean_to_task(o));
@@ -425,7 +434,7 @@ static object * lean_del_core_other(object * o, uint8 tag, object * todo) {
         break;
     case LeanExternal:
         lean_to_external(o)->m_class->m_finalize(lean_to_external(o)->m_data);
-        lean_free_small_object(o);
+        free_small_object(o);
         break;
     default:
         lean_unreachable();
@@ -439,7 +448,7 @@ static object * lean_del_core(object * o, object * todo) {
         object ** it  = lean_ctor_obj_cptr(o);
         object ** end = it + lean_ctor_num_objs(o);
         for (; it != end; ++it) dec(*it, todo);
-        lean_free_small_object(o);
+        free_small_object(o);
         return todo;
     } else {
         return lean_del_core_other(o, tag, todo);
@@ -763,13 +772,13 @@ static lean_task_imp * alloc_task_imp(obj_arg c, unsigned prio, bool keep_alive)
 }
 
 static void free_task_imp(lean_task_imp * imp) {
-    lean_free_small_object((lean_object*)imp);
+    free_small_object((lean_object*)imp);
 }
 
 static void free_task(lean_task_object * t) {
     lean_task_imp* imp = t->m_imp.load(std::memory_order_relaxed);
     if (imp) free_task_imp(imp);
-    lean_free_small_object((lean_object*)t);
+    free_small_object((lean_object*)t);
 }
 
 struct scoped_current_task_object : flet<lean_task_object *> {
@@ -786,9 +795,18 @@ class task_manager {
     unsigned                                      m_queues_size{0};
     unsigned                                      m_max_prio{0};
     condition_variable                            m_queue_cv;
-    condition_variable                            m_task_finished_cv;
+    // Waiters for a task block on the variable its address selects. With a single one, every finished
+    // task would wake all blocked threads, most of which then go back to sleep.
+    static constexpr size_t                       num_task_finished_cvs = 64;
+    condition_variable                            m_task_finished_cvs[num_task_finished_cvs];
+    // `wait_any` waits for several tasks and is woken by all of them.
+    condition_variable                            m_any_task_finished_cv;
     condition_variable                            m_dedicated_finished_cv;
     bool                                          m_shutting_down{false};
+
+    condition_variable & task_finished_cv(lean_task_object * t) {
+        return m_task_finished_cvs[((reinterpret_cast<size_t>(t) >> 4) * 0x9E3779B1u >> 16) % num_task_finished_cvs];
+    }
 
     lean_task_object * dequeue() {
         lean_assert(m_queues_size != 0);
@@ -953,7 +971,8 @@ class task_manager {
         /* After the task has been finished and we propagated
            dependencies, we can release `imp` and keep just the value */
         free_task_imp(imp);
-        m_task_finished_cv.notify_all();
+        task_finished_cv(t).notify_all();
+        m_any_task_finished_cv.notify_all();
     }
 
     void handle_finished(unique_lock<mutex> & lock, lean_task_object * t, lean_task_imp * imp) {
@@ -1061,7 +1080,7 @@ public:
             else
                 m_queue_cv.notify_one();
         }
-        m_task_finished_cv.wait(lock, [&]() { return t->m_value != nullptr; });
+        task_finished_cv(t).wait(lock, [&]() { return t->m_value != nullptr; });
         if (in_pool) {
             m_max_std_workers--;
         }
@@ -1074,7 +1093,7 @@ public:
         while (true) {
             if (object * t = wait_any_check(task_list))
                 return t;
-            m_task_finished_cv.wait(lock);
+            m_any_task_finished_cv.wait(lock);
         }
     }
 
@@ -1374,7 +1393,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_promise_result_opt(b_obj_arg promise) {
 void deactivate_promise(lean_promise_object * promise) {
     g_task_manager->resolve(promise->m_result, mk_option_none());
     lean_dec_ref((lean_object *)promise->m_result);
-    lean_free_small_object((lean_object *)promise);
+    free_small_object((lean_object *)promise);
 }
 
 // =======================================

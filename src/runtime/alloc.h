@@ -10,6 +10,11 @@ Author: Leonardo de Moura
 #include <lean/lean.h>
 #include "runtime/alloc_tls.h"
 
+#ifdef LEAN_MIMALLOC
+/* Frees any object allocated by the runtime. Defined in `runtime/mimalloc.cpp`. */
+extern "C" void lean_free_small_object_core(lean_object * o);
+#endif
+
 namespace lean {
 LEAN_EXPORT void * alloc(size_t sz);
 LEAN_EXPORT void dealloc(void * o, size_t sz);
