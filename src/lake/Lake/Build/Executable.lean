@@ -12,6 +12,7 @@ import Lake.Build.Target.Fetch
 import Lake.Build.Common
 import Lake.Build.Infos
 import Lake.Build.Module
+import Lean.Data.Json
 
 namespace Lake
 open System (FilePath)
@@ -39,12 +40,52 @@ private def sinterWorker? : FetchM (Option FilePath) := do
   if worker.isAbsolute && (← worker.pathExists) then return some worker
   return none
 
+-- Fetching several executable targets must not start one speculative
+-- process per target. Others take the existing synchronous path.
+private initialize preloadActive : Std.Mutex Bool ← Std.Mutex.new false
+
+/-- The optional planner's input belongs to
+    the job, so dropping the job closes the pipe and cancels the wait.
+    The background tasks drain both streams and reap the child. -/
+private structure PlannerStart where
+  input : IO.FS.Handle
+  ready : Task (Except IO.Error String)
+  result : Task (Except IO.Error IO.Process.Output)
+
+private def startPlanner? (planner : FilePath) : FetchM (Option PlannerStart) := do
+  let env := #[("LEAN_PATH", some (← getLeanPath).toString),
+    ("LEAN_SYSROOT", some (← getLeanSysroot).toString)]
+  if ← preloadActive.atomically (modifyGet fun busy => (busy,true)) then return none
+  let .ok child ← (IO.Process.spawn {
+    cmd := planner.toString, args := #["--await-lake"], stdin := .piped,
+    stdout := .piped, stderr := .piped, env }).toBaseIO
+    | preloadActive.atomically (set false)
+      return none
+  let (input,child) ← child.takeStdin
+  let ready ← IO.asTask (prio := .dedicated) child.stdout.getLine
+  let result ← IO.asTask (prio := .dedicated) do try
+    let out ← IO.asTask (prio := .dedicated) do
+      discard <| IO.ofExcept ready.get
+      child.stdout.readToEnd
+    let err ← child.stderr.readToEnd.toBaseIO
+    let status ← child.wait
+    return (⟨status,← IO.ofExcept out.get,← IO.ofExcept err⟩ : IO.Process.Output)
+  finally
+    preloadActive.atomically (set false)
+  return some ⟨input,ready,result⟩
+
+private def PlannerStart.call (s : PlannerStart) (args : Array String) : IO IO.Process.Output := do
+  s.input.putStrLn (Lean.toJson args).compress
+  s.input.flush
+  IO.ofExcept s.result.get
+
 private structure SinterPlanner where
+  started : Option PlannerStart
   path : FilePath
   binary : Job Hash
   modules : Job Hash
 
-private def sinterPlanner? (worker : FilePath) : FetchM (Option SinterPlanner) := do
+private def sinterPlanner? (worker : FilePath) (early : Bool) : FetchM (Option SinterPlanner) := do
   if (← IO.getEnv "LAKE_SINTER_PLANNER") == some "off" then return none
   let providers := (← getLeanSysroot) / "providers"
   let bundled := providers / "bin" / "sinterc"
@@ -52,13 +93,14 @@ private def sinterPlanner? (worker : FilePath) : FetchM (Option SinterPlanner) :
   let identity := providers / "planner.sha256"
   unless (← planner.pathExists) && (← identity.pathExists) && (← bundled.pathExists) do return none
   unless (← IO.FS.realPath worker) == (← IO.FS.realPath bundled) do return none
-  return some ⟨planner, ← sinterWorkerHash planner, ← sinterWorkerHash identity⟩
+  let started ← if early then startPlanner? planner else pure none
+  return some ⟨started, planner, ← sinterWorkerHash planner, ← sinterWorkerHash identity⟩
 
 private def sinterJobs : IO Nat := do
   let threads := (← IO.getEnv "LEAN_NUM_THREADS").bind String.toNat?
   return max 1 (threads.getD (System.Platform.Internal.getHardwareConcurrency ()).toNat)
 
-private def LeanExe.planSinter (self : LeanExe) (planner worker : FilePath)
+private def LeanExe.planSinter (started : Option PlannerStart) (self : LeanExe) (planner worker : FilePath)
     (inputs : Array FilePath) (output : FilePath) (ffiArgs : Array String) : JobM Bool := do
   let app := self.root.name.toString
   if app.toName != self.root.name || inputs.any (·.toString.contains '\n') then return false
@@ -69,7 +111,12 @@ private def LeanExe.planSinter (self : LeanExe) (planner worker : FilePath)
     "--jobs", toString (← sinterJobs), "-o", output.toString] ++ ffiArgs
   let env := #[("LEAN_PATH", some (← getLeanPath).toString),
     ("LEAN_SYSROOT", some (← getLeanSysroot).toString)]
-  let result ← (IO.Process.output {cmd := planner.toString, args, env}).toBaseIO
+  -- Old bundled planners and failed preloads use the ordinary invocation.
+  -- After the handshake, a refusal takes the existing native fallback.
+  let ready := started.filter fun s => s.ready.get.toOption == some "SINTER_LAKE_READY 1\n"
+  let result ← match ready with
+    | some s => (s.call args).toBaseIO
+    | none => (IO.Process.output {cmd := planner.toString, args, env}).toBaseIO
   match result with
   | .ok out =>
     if out.exitCode == 0 && (← output.pathExists) then
@@ -189,7 +236,7 @@ private def LeanExe.trySinter (self : LeanExe) (worker : FilePath) (workerJob : 
     let linked := dir / "linked"
     let whole := dir / "whole"
     let selected ← match planner with
-      | some plan => self.planSinter plan.path worker inputs planned ffiArgs
+      | some plan => self.planSinter plan.started plan.path worker inputs planned ffiArgs
       | none => pure false
     -- link-mods has a static x86-64 process ABI and no external libraries.
     let separate ← if !selected && ffiArgs == #["--allow-ffi"] then
@@ -226,7 +273,10 @@ def LeanExe.recBuildExe (self : LeanExe) : FetchM (Job FilePath) :=
   if imports.any (fun mod => !mod.lib.moreLinkObjs.isEmpty) then return ← self.buildWithLeanc
   -- Hash the compiler while Lean elaborates the imports and entry module.
   let workerJob ← sinterWorkerHash worker
-  let planner ← sinterPlanner? worker
+  -- Do not start a process on the up-to-date path or under a single-job budget.
+  let early := !(← self.file.pathExists) && (← sinterJobs) > 1 &&
+    (← IO.getEnv "LAKE_SINTER_PRELOAD") != some "off"
+  let planner ← sinterPlanner? worker early
   let libs := (imports.push root).foldl (·.insert ·.lib) OrdHashSet.empty |>.toArray
   let mut shared := #[]
   for lib in libs do
