@@ -2519,7 +2519,10 @@ private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
 
 set_option compiler.ignoreBorrowAnnotation true in
 @[export lean_is_expr_def_eq]
-partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecDepth do
+partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := do
+  -- `isDefEqQuick` succeeds on identical terms. Skip the context and trace node around it.
+  if (unsafe ptrEq t s) && !(← getOptionsUnrestricted).hasTrace then return true
+  withIncRecDepth do
   withTraceNodeBefore `Meta.isDefEq (fun _ => do
     -- unrestricted: trace collection only
     if trace.Meta.isDefEq.printTransparency.get (← getOptionsUnrestricted) then

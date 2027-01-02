@@ -15,6 +15,7 @@ public import Lean.Meta.Match.MatcherInfo
 public import Lean.Meta.Match.MatchPatternAttr
 public import Lean.Meta.Transform
 import Lean.Util.FoldConsts
+import all Lean.Environment
 import Init.While
 import Init.Data.String.Csimp
 import Init.Data.Range.Polymorphic.Iterators
@@ -673,6 +674,13 @@ private opaque start (state : @& IO.Ref State) (pair : Bool) : BaseIO Unit
 private opaque exhausted (state : @& IO.Ref State) : BaseIO Bool
 @[extern "lean_sinter_meta_end"]
 private opaque finish : BaseIO Unit
+@[extern "lean_sinter_meta_env_check"]
+private opaque envCacheCheck (map1 : @& ImportedConsts ConstantInfo)
+    (extra : @& SMap Name ReducibilityStatus) (flags : UInt8) (info : @& ConstantInfo) : BaseIO UInt8
+@[extern "lean_sinter_meta_env_record"]
+private opaque envCacheRecord (map1 : @& ImportedConsts ConstantInfo)
+    (extra : @& SMap Name ReducibilityStatus) (flags : UInt8)
+    (infos : @& Array ConstantInfo) (val : UInt8) : BaseIO Unit
 
 private builtin_initialize exhaustedId : InternalExceptionId ← registerInternalExceptionId `sinterExhausted
 
@@ -692,28 +700,89 @@ private def enabled : MetaM Bool := do
 -- The kernel does not know about scoped reducibility attributes. Check even
 -- previously quoted bodies in the current elaboration environment. Never
 -- wait for a pending kernel task or expose a private body via the worker.
+-- Positive and negative outcomes for imported constants are cached under
+-- (map₁, reducibilityExtra, flags) so parallel Elab.async branches do not
+-- re-walk thousands of imported constants on every probe.
 private def environment? (roots : Array Name) : MetaM (Option Kernel.Environment) := do
   let env ← getEnv
   unless ← IO.hasFinished env.checked do return none
   let kenv := env.toKernelEnv
   let all := (← getTransparency) == .all
+  let map1 := kenv.constants.map₁
+  let map2 := kenv.constants.map₂
+  let extra := reducibilityExtraExt.getState env
+  let flags : UInt8 := (if all then 1 else 0) ||| (if env.isExporting then 2 else 0)
   let mut todo := roots
+  let mut parents : Array Nat := Array.range roots.size
+  let mut impInfos : Array (Option ConstantInfo) := Array.replicate roots.size none
+  let mut visitedImported : Array ConstantInfo := #[]
   let mut seen : NameHashSet := {}
   let mut i := 0
+  let recordFailure (idx : Nat) (extraFail : Option ConstantInfo) (parents : Array Nat)
+      (impInfos : Array (Option ConstantInfo)) : BaseIO Unit := do
+    let mut bad : Array ConstantInfo := #[]
+    if let some info := extraFail then
+      bad := bad.push info
+    let mut cur := idx
+    let mut steps := 0
+    while cur < impInfos.size && steps < 4096 do
+      if let some info := impInfos[cur]! then
+        bad := bad.push info
+      let p := parents[cur]!
+      if p ≥ impInfos.size || p == cur then break
+      cur := p
+      steps := steps + 1
+    unless bad.isEmpty do
+      envCacheRecord map1 extra flags bad 2
   while h : i < todo.size do
+    let cur := i
     let n := todo[i]
     i := i + 1
     if i % 256 == 0 then checkSystem "sinter"
     if seen.contains n then continue
     seen := seen.insert n
-    let some info := kenv.find? n | return none
+    let (info, isImported) ←
+      match map2.find? n with
+      | some info => pure (info, false)
+      | none =>
+        match map1.findConstCached? n with
+        | some info => pure (info, true)
+        | none =>
+          recordFailure cur none parents impInfos
+          return none
+    if isImported then
+      impInfos := impInfos.set! cur (some info)
+      match ← envCacheCheck map1 extra flags info with
+      | 1 => continue
+      | 2 =>
+        recordFailure cur none parents impInfos
+        return none
+      | _ => pure ()
     if let .defnInfo d := info then
-      unless (env.findAsync? n).any (·.kind == .defn) do return none
-      if !all && (← isIrreducible n) then return none
-      todo := d.value.foldConsts todo fun n ns => ns.push n
+      unless (env.findAsync? n).any (·.kind == .defn) do
+        recordFailure cur (if isImported then some info else none) parents impInfos
+        return none
+      if !all && (← isIrreducible n) then
+        recordFailure cur (if isImported then some info else none) parents impInfos
+        return none
+      let oldSize := todo.size
+      todo := d.value.foldConsts todo fun m ns => ns.push m
+      let added := todo.size - oldSize
+      if added > 0 then
+        parents := parents ++ Array.replicate added cur
+        impInfos := impInfos ++ Array.replicate added none
     if let .recInfo r := info then
       for rule in r.rules do
-        todo := rule.rhs.foldConsts todo fun n ns => ns.push n
+        let oldSize := todo.size
+        todo := rule.rhs.foldConsts todo fun m ns => ns.push m
+        let added := todo.size - oldSize
+        if added > 0 then
+          parents := parents ++ Array.replicate added cur
+          impInfos := impInfos ++ Array.replicate added none
+    if isImported then
+      visitedImported := visitedImported.push info
+  unless visitedImported.isEmpty do
+    envCacheRecord map1 extra flags visitedImported 1
   return some kenv
 
 -- Count real Meta steps across nested calls. Only the outermost candidate
@@ -859,6 +928,13 @@ where
       | .app f ..       =>
         let cfg ← getConfig
         let f := f.getAppFn
+        -- Applications of constants are the common case. A constant is its own weak head normal form,
+        -- and neither a lambda nor a delayed assigned metavariable.
+        if let .const cname lvls := f then
+          Sinter.tick
+          trace[Meta.whnf] f
+          unless cfg.iota do return e
+          return (← goConstApp cname lvls e)
         let f' ← go f
         /-
         If `f'` is a lambda, then we perform beta-reduction here IF
@@ -878,24 +954,8 @@ where
         else
           let e := if f == f' then e else e.updateFn f'
           unless cfg.iota do return e
-          match (← reduceMatcher? e) with
-          | .reduced eNew => go eNew
-          | .partialApp   => pure e
-          | .stuck _      => pure e
-          | .notMatcher   =>
-            let .const cname lvls := f'.getAppFn | return e
-            let some cinfo := (← getEnv).find? cname | return e
-            match cinfo with
-            | .recInfo rec    => reduceRec rec lvls e.getAppArgs (fun _ => return e) (fun e => do recordUnfold cinfo.name; go e)
-            | .quotInfo rec   => reduceQuotRec rec e.getAppArgs (fun _ => return e) (fun e => do recordUnfold cinfo.name; go e)
-            | c@(.defnInfo _) => do
-              if (← isAuxDef c.name) then
-                recordUnfold c.name
-                deltaBetaDefinition c lvls e.getAppRevArgs (fun _ => return e) go
-              else
-                return e
-            | .axiomInfo val => recordUnfoldAxiom val.name; return e
-            | _ => return e
+          let .const cname lvls := f'.getAppFn | return e
+          goConstApp cname lvls e
       | .proj _ i c =>
         let k (c : Expr) := do
           match (← projectCore? c i) with
@@ -908,6 +968,26 @@ where
         -- Remark: If the current transparency setting is `reducible`, we should not increase it to `instances`
         | .yesWithDeltaI => k (← whnfAtMostI c)
       | _ => unreachable!
+
+  /-- Matcher, recursor and auxiliary definition reduction at the application `e` of `cname`. -/
+  goConstApp (cname : Name) (lvls : List Level) (e : Expr) : MetaM Expr := do
+    match (← reduceMatcher? e) with
+    | .reduced eNew => go eNew
+    | .partialApp   => pure e
+    | .stuck _      => pure e
+    | .notMatcher   =>
+      let some cinfo := (← getEnv).find? cname | return e
+      match cinfo with
+      | .recInfo rec    => reduceRec rec lvls e.getAppArgs (fun _ => return e) (fun e => do recordUnfold cinfo.name; go e)
+      | .quotInfo rec   => reduceQuotRec rec e.getAppArgs (fun _ => return e) (fun e => do recordUnfold cinfo.name; go e)
+      | c@(.defnInfo _) => do
+        if (← isAuxDef c.name) then
+          recordUnfold c.name
+          deltaBetaDefinition c lvls e.getAppRevArgs (fun _ => return e) go
+        else
+          return e
+      | .axiomInfo val => recordUnfoldAxiom val.name; return e
+      | _ => return e
 
 /--
 `ite`, `dite`, `cond`, `Bool.and`, and `Bool.or` are `match`-expressions in disguise. If `e` is an
@@ -1106,6 +1186,32 @@ private def unfoldDefault (fInfo : ConstantInfo) (us : List Level) (e : Expr) : 
       recordUnfoldAxiom fInfo.name
     return none
 
+@[extern "lean_meta_fact_get"]
+private opaque declFactGet (kind : UInt8) (consts : @& ConstMap) (async : @& AsyncConsts)
+    (n : @& Name) : BaseIO UInt8
+@[extern "lean_meta_fact_set"]
+private opaque declFactSet (kind : UInt8) (consts : @& ConstMap) (async : @& AsyncConsts)
+    (n : @& Name) (val : UInt8) : BaseIO Unit
+
+/--
+The smart unfolding declaration of `n`, if any. Most imported definitions have none, which takes a
+search through the declarations of the current module to establish. The answer only depends on the
+imported and the local constants, so it is remembered until either changes.
+-/
+private def getSmartUnfoldingDecl? (env : Environment) (n : Name) : BaseIO (Option ConstantInfo) := do
+  let consts := (env.base.get env).constants
+  let async := env.asyncConsts
+  if (← declFactGet 0 consts async n) == 1 then return none
+  let heartbeats ← IO.getNumHeartbeats
+  match env.find? (skipRealize := true) (mkSmartUnfoldingNameFor n) with
+  | none =>
+    declFactSet 0 consts async n 1
+    IO.setNumHeartbeats heartbeats
+    return none
+  | some info =>
+    IO.setNumHeartbeats heartbeats
+    return some info
+
 mutual
   /--
   Unfold definition using "smart unfolding" if possible.
@@ -1121,7 +1227,7 @@ mutual
           let unfoldDefault (_ : Unit) : MetaM (Option Expr) :=
             unfoldDefault fInfo fLvls e
           if (← getOptionFlags).smartUnfolding then
-            match ((← getEnv).find? (skipRealize := true) (mkSmartUnfoldingNameFor fInfo.name)) with
+            match (← getSmartUnfoldingDecl? (← getEnv) fInfo.name) with
             | some fAuxInfo@(.defnInfo _) =>
               -- We use `preserveMData := true` to make sure the smart unfolding annotation are not erased in an over-application.
               deltaBetaDefinition fAuxInfo fLvls e.getAppRevArgs (preserveMData := true) (fun _ => pure none) fun e₁ => do
@@ -1185,7 +1291,7 @@ mutual
       let some cinfo ← getConstInfoNoEx? declName ignoreTransparency | pure none
       -- check smart unfolding only after `getUnfoldableConstNoEx?` because smart unfoldings have a
       -- significant chance of not existing and `Environment.contains` misses are more costly
-      if (← getOptionFlags).smartUnfolding && (← getEnv).contains (mkSmartUnfoldingNameFor declName) then
+      if (← getOptionFlags).smartUnfolding && (← getSmartUnfoldingDecl? (← getEnv) declName).isSome then
         return none
       else
         unless cinfo.hasValue do
@@ -1323,7 +1429,8 @@ def reduceNat? (e : Expr) : MetaM (Option Expr) :=
 set_option compiler.ignoreBorrowAnnotation true in
 @[export lean_whnf]
 partial def whnfImp (e : Expr) : MetaM Expr :=
-  withIncRecDepth <| whnfEasyCases e fun e => do
+  -- `withIncRecDepth` copies the context, which most easy cases do not need
+  whnfEasyCases e fun e => withIncRecDepth do
     if (← useWHNFCache e) then
       -- one key for the lookup and the insertion: the configuration does not change in between
       let key ← mkExprConfigCacheKey e

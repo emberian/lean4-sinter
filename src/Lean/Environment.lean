@@ -2937,17 +2937,23 @@ unsafe def Internal.preloadImportPrefix (imports : Array Import)
   importPrefixRef.set (some {imports, roots, lib, state, claim})
 
 private def takeImportPrefix (imports : Array Import) (level : OLeanLevel)
-    (arts : NameMap ImportArtifacts) : IO ImportState := do
-  unless level == .private do return default
-  let some p ← importPrefixRef.swap none | return default
-  unless imports.extract 0 p.imports.size == p.imports do return default
+    (arts : NameMap ImportArtifacts) : IO (ImportState × Nat) := do
+  unless level == .private do return (default, 0)
+  let some p ← importPrefixRef.swap none | return (default, 0)
+  unless imports.extract 0 p.imports.size == p.imports do return (default, 0)
   for (name, _) in arts do
-    if p.roots.contains name.getRoot then return default
+    if p.roots.contains name.getRoot then return (default, 0)
   let sp ← searchPathRef.get
   for root in p.roots do
-    unless (← sp.findRootWithExt "olean" root) == some p.lib do return default
-  unless ← p.claim do return default
-  return p.state
+    unless (← sp.findRootWithExt "olean" root) == some p.lib do return (default, 0)
+  unless ← p.claim do return (default, 0)
+  return (p.state, p.imports.size)
+
+private def importArtifactsOptEq (a b : Option ImportArtifacts) : Bool :=
+  match a, b with
+  | none, none => true
+  | some x, some y => x.toArrays == y.toArrays
+  | _, _ => false
 
 /-- Exact import inputs for a single Linux compiler worker, before setting its main module. -/
 structure Internal.ImportPlan where
@@ -2963,9 +2969,47 @@ def Internal.ImportPlan.matchesPlan (a b : ImportPlan) : Bool :=
   a.level == b.level && a.trustLevel == b.trustLevel && a.imports == b.imports &&
     a.opts == b.opts && a.opts.hasTrace == b.opts.hasTrace && a.arts.beq b.arts
 
+@[export lean_sinter_plan_len]
+def Internal.ImportPlan.importCount (a : ImportPlan) : UInt32 :=
+  UInt32.ofNat a.imports.size
+
+@[export lean_sinter_common_prefix]
+def Internal.ImportPlan.commonPrefixLen (a b : ImportPlan) : UInt32 := Id.run do
+  if a.level != b.level then return 0
+  let limit := if a.imports.size <= b.imports.size then a.imports.size else b.imports.size
+  let mut i := 0
+  while i < limit do
+    let imp := a.imports[i]!
+    if imp != b.imports[i]! then break
+    if !importArtifactsOptEq (a.arts.find? imp.module) (b.arts.find? imp.module) then break
+    i := i + 1
+  return UInt32.ofNat i
+
+@[export lean_sinter_truncate_plan]
+def Internal.ImportPlan.truncate (a : ImportPlan) (len : UInt32) : Option ImportPlan :=
+  let k := len.toNat
+  if k == 0 || k > a.imports.size then none
+  else some { a with imports := a.imports.extract 0 k }
+
+@[export lean_sinter_worth_prefix]
+private def worthPrefix (plan : Internal.ImportPlan) (len : UInt32) : IO Bool := do
+  let k := len.toNat
+  if k == 0 || k > plan.imports.size then return false
+  if plan.level == .private then
+    if let some p ← importPrefixRef.get then
+      if k <= p.imports.size && plan.imports.extract 0 k == p.imports.extract 0 k then
+        let mut overridden := false
+        for (name, _) in plan.arts do
+          if p.roots.contains name.getRoot then
+            overridden := true
+            break
+        unless overridden do return false
+  return true
+
 private structure ImportCheckpoint where
   plan : Internal.ImportPlan
-  env : Environment
+  state : ImportState
+  env? : Option Environment
   finalized : Bool
   roots : NameMap System.FilePath
   missingIR : Array System.FilePath
@@ -2974,6 +3018,27 @@ private builtin_initialize checkpointRef : IO.Ref (Option ImportCheckpoint) ← 
 
 def Internal.hasImportCheckpoint : BaseIO Bool := do
   return (← checkpointRef.get).isSome
+
+private def ImportCheckpoint.matchesPrefix (cp : ImportCheckpoint) (req : Internal.ImportPlan) :
+    Bool := Id.run do
+  if cp.finalized || cp.plan.level != req.level || cp.plan.imports.size > req.imports.size then
+    return false
+  for h : i in *...cp.plan.imports.size do
+    if cp.plan.imports[i] != req.imports[i]! then
+      return false
+  for name in cp.state.moduleNames do
+    if !importArtifactsOptEq (cp.plan.arts.find? name) (req.arts.find? name) then
+      return false
+  return true
+
+@[export lean_sinter_match_checkpoint]
+private def matchCheckpoint (req : Internal.ImportPlan) : IO UInt8 := do
+  let some cp ← checkpointRef.get | return 0
+  if cp.env?.isSome && cp.plan.matchesPlan req then
+    return 1
+  if cp.matchesPrefix req then
+    return 2
+  return 0
 
 -- The region reader checks file identities. Also check negative lookups and re-resolve
 -- package roots without the findOLean cache, as an earlier search entry can appear.
@@ -2988,15 +3053,26 @@ private def validRoots : IO Bool := do
   return true
 
 /--
-Build the shared import state before the worker starts any threads. The caller must supply the
-complete initializer index and keep every imported region alive for the lifetime of the process.
+Build the shared import state before the worker starts any threads. When forked from a
+pre-finalization prefix checkpoint, extends that checkpoint's `ImportState` over only the
+remaining imports. Returns `0` for a deferred exact checkpoint, `1` for a finalized exact
+checkpoint, and `2` for a prefix-only `ImportState` checkpoint.
 -/
 unsafe def Internal.ImportPlan.prepare (plan : ImportPlan)
-    (initModules : Environment → Array Nat) : IO Bool := do
+    (initModules : Environment → Array Nat) (prefixOnly : Bool := false) : IO UInt8 := do
   let {imports, opts, trustLevel, level, arts} := plan
-  let initial ← takeImportPrefix imports level arts
-  let (_, s) ← (importModulesCore (globalLevel := level) imports arts).run initial
-  let env ← makeImportBase s imports trustLevel true level (level != .private) false
+  let (initial, startIdx) ←
+    if let some parent ← checkpointRef.swap none then
+      unless parent.matchesPrefix plan do
+        throw <| IO.userError "parent prefix checkpoint mismatch"
+      importPrefixRef.set none
+      pure (parent.state, parent.plan.imports.size)
+    else
+      let res ← takeImportPrefix imports level arts
+      importPrefixRef.set none
+      pure res
+  let rest := if startIdx == 0 then imports else imports.extract startIdx imports.size
+  let (_, s) ← (importModulesCore (globalLevel := level) rest arts).run initial
   let sp ← searchPathRef.get
   let mut roots : NameMap System.FilePath := {}
   let mut missingIR := #[]
@@ -3014,6 +3090,22 @@ unsafe def Internal.ImportPlan.prepare (plan : ImportPlan)
     if mod.irParts.isEmpty && (level > .exported || mod.importAll || mod.needsIRTrans) then
       missingIR := missingIR.push (base.withExtension "ir.sig")
 
+  if prefixOnly then
+    let usedArts := s.moduleNames.foldl (init := ({} : NameMap ImportArtifacts)) fun m name =>
+      if let some a := arts.find? name then m.insert name a else m
+    let s ← Runtime.markPersistent s
+    checkpointRef.set (some {
+      plan := { plan with arts := usedArts }
+      state := s
+      env? := none
+      finalized := false
+      roots
+      missingIR
+    })
+    return 2
+
+  let env ← makeImportBase s imports trustLevel true level (level != .private) false
+
   -- Package initializers can start threads, observe the PID or perform IO. In that case
   -- share only the base and run the extension pass once in each leaf after runtime startup.
   let lib ← getLibDir (← getBuildDir)
@@ -3026,9 +3118,10 @@ unsafe def Internal.ImportPlan.prepare (plan : ImportPlan)
     let some path := roots.find? name.getRoot | return false
     return (path == lib && [`Init, `Std, `Lean].contains name.getRoot) ||
       (path.isAbsolute && shared.contains path)
+  let state ← if finalized then pure default else Runtime.markPersistent s
   let env ← if finalized then withImporting (finishImport env opts true true) else pure env
-  checkpointRef.set (some {plan, env, finalized, roots, missingIR})
-  return finalized
+  checkpointRef.set (some {plan, state, env? := some env, finalized, roots, missingIR})
+  return if finalized then 1 else 0
 
 /--
 Creates environment object from given imports.
@@ -3056,19 +3149,28 @@ def importModules (imports : Array Import) (opts : Options) (trustLevel : UInt32
   for imp in imports do
     if imp.module matches .anonymous then
       throw <| IO.userError "import failed, trying to import module with anonymous name"
-  if let some cp ← checkpointRef.get then
-    checkpointRef.set none
-    unless leakEnv && loadExts && plugins.isEmpty &&
-        cp.plan.matchesPlan {imports, opts, trustLevel, level, arts} do
+  if let some cp ← checkpointRef.swap none then
+    let req : Internal.ImportPlan := {imports, opts, trustLevel, level, arts}
+    unless leakEnv && loadExts && plugins.isEmpty do
       throw <| IO.userError "module setup changed during import"
-    if cp.finalized then return cp.env
-    return ← withImporting (finishImport cp.env opts true true)
+    if let some env := cp.env? then
+      if cp.plan.matchesPlan req then
+        if cp.finalized then return env
+        return ← withImporting (finishImport env opts true true)
+    if cp.matchesPrefix req then
+      return ← withImporting do
+        let rest := imports.extract cp.plan.imports.size imports.size
+        let (_, s) ← (importModulesCore (globalLevel := level) rest arts).run cp.state
+        finalizeImport (leakEnv := true) (loadExts := true) (level := level)
+          s imports opts trustLevel
+    throw <| IO.userError "module setup changed during import"
   withImporting do
     plugins.forM fun {path, initFn?} => Lean.loadPlugin path initFn?
-    let initial ← if leakEnv && loadExts && plugins.isEmpty then
+    let (initial, startIdx) ← if leakEnv && loadExts && plugins.isEmpty then
       takeImportPrefix imports level arts
-    else pure default
-    let (_, s) ← (importModulesCore (globalLevel := level) imports arts).run initial
+    else pure (default, 0)
+    let rest := if startIdx == 0 then imports else imports.extract startIdx imports.size
+    let (_, s) ← (importModulesCore (globalLevel := level) rest arts).run initial
     finalizeImport (leakEnv := leakEnv) (loadExts := loadExts) (level := level)
       s imports opts trustLevel
 

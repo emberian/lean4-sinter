@@ -38,6 +38,12 @@ are immutable, so old and new table can share them) and publishes the new table 
 pointer; old tables are kept until the cache is freed as concurrent readers may still probe them,
 with total overhead below the final table's size thanks to geometric growth. Insertions racing with
 a swap go to the old table and are merely lost.
+
+A small direct-mapped table per thread fronts the global cache. It is keyed by the addresses of the
+root and the name, so a hit reads neither the name nor the global entry. Its slots own nothing:
+roots, keys and values of global entries are never freed, and a name other than the entry's own key
+is only remembered if it is persistent. Persistent names are freed in one way only, when their
+region is unmapped, and `const_cache_before_region_free` makes every thread forget its table first.
 */
 
 extern "C" lean_object * lean_imported_consts_find_entry_core(lean_obj_arg root, lean_obj_arg n);
@@ -155,6 +161,40 @@ void cache_foreach(void *, b_lean_obj_arg) {
     // visit them
 }
 
+struct l1_slot {
+    lean_object * m_root;
+    lean_object * m_name;
+    // the cached `Option` result object, and its `mod_idx_of`
+    lean_object * m_val;
+    lean_object * m_idx;
+};
+
+constexpr size_t l1_num_slots = 1 << 12;
+
+struct l1_table {
+    l1_slot * m_slots = nullptr;
+    size_t m_epoch = 0;
+    ~l1_table() { free(m_slots); }
+};
+
+thread_local l1_table g_l1;
+std::atomic<size_t> g_l1_epoch(0);
+
+inline l1_slot & l1_probe(l1_table & t, lean_object * root, lean_object * n) {
+    size_t h = (reinterpret_cast<uintptr_t>(n) >> 3) ^ (reinterpret_cast<uintptr_t>(root) >> 4);
+    h *= 0x9E3779B97F4A7C15ull;
+    return t.m_slots[h >> (64 - 12)];
+}
+
+/* Empties the table of this thread if it is new or a region was unmapped since its last use. */
+__attribute__((noinline)) void l1_reset(l1_table & t, size_t epoch) {
+    free(t.m_slots);
+    t.m_slots = static_cast<l1_slot *>(calloc(l1_num_slots, sizeof(l1_slot)));
+    if (!t.m_slots)
+        lean_internal_panic_out_of_memory();
+    t.m_epoch = epoch;
+}
+
 lean_external_class * get_cache_class() {
     static lean_external_class * cls = lean_register_external_class(cache_finalize, cache_foreach);
     return cls;
@@ -168,6 +208,11 @@ static inline lean_object * mod_idx_of(b_lean_obj_arg r) {
     return lean_box(lean_unbox(lean_ctor_get(lean_ctor_get(r, 0), 1)) + 1);
 }
 
+/* Forgets all names that may point into a region that is about to be unmapped. */
+void const_cache_before_region_free() {
+    g_l1_epoch.fetch_add(1);
+}
+
 template <bool owned>
 static lean_obj_res find_cached_miss(cache & c, table * t, uint64_t h, size_t empty,
         b_lean_obj_arg root, b_lean_obj_arg n, lean_object * (*core)(lean_obj_arg, lean_obj_arg));
@@ -178,6 +223,20 @@ static lean_obj_res find_cached_miss(cache & c, table * t, uint64_t h, size_t em
 template <bool owned, bool idx_only>
 static inline __attribute__((always_inline)) lean_obj_res find_cached_in(cache & c,
         b_lean_obj_arg root, b_lean_obj_arg n, lean_object * (*core)(lean_obj_arg, lean_obj_arg)) {
+    l1_slot * l1 = nullptr;
+    if (!owned) {
+        l1_table & t = g_l1;
+        size_t epoch = g_l1_epoch.load(std::memory_order_relaxed);
+        if (LEAN_UNLIKELY(!t.m_slots || t.m_epoch != epoch))
+            l1_reset(t, epoch);
+        l1 = &l1_probe(t, root, n);
+        if (LEAN_LIKELY(l1->m_name == n && l1->m_root == root)) {
+            if (idx_only)
+                return l1->m_idx;
+            lean_inc(l1->m_val);
+            return l1->m_val;
+        }
+    }
     table * t = c.m_table.load();
     uint64_t h = entry_hash(root, n);
     size_t slot = static_cast<size_t>(h) & (t->m_num_slots - 1);
@@ -191,6 +250,8 @@ static inline __attribute__((always_inline)) lean_obj_res find_cached_in(cache &
             break;
         }
         if (e->m_root == root && lean_name_eq(e->m_key, n)) {
+            if (!owned && (n == e->m_key || lean_is_persistent(n)))
+                *l1 = { root, n, e->m_val, mod_idx_of(e->m_val) };
             if (idx_only)
                 return mod_idx_of(e->m_val);
             // the value is pinned by the entry and multi-threaded
@@ -220,6 +281,16 @@ static lean_obj_res find_cached_miss(cache & c, table * t, uint64_t h, size_t em
     // cached depends on other threads, and an exclusive result would let the caller save
     // allocations, making heartbeats nondeterministic.
     lean_mark_mt(r);
+    // Entries of the global cache are never freed. The constant itself is usually persistent
+    // already, and then hits need not count references to the option and the pair around it either.
+    if (!owned && empty != t->m_num_slots && !lean_is_scalar(r)) {
+        lean_object * p = lean_ctor_get(r, 0);
+        lean_object * v = lean_ctor_get(p, 0);
+        if (r->m_rc == -1 && p->m_rc == -1 && (lean_is_scalar(v) || lean_is_persistent(v))) {
+            p->m_rc = 0;
+            r->m_rc = 0;
+        }
+    }
     if (empty == t->m_num_slots)
         return r;
     // Pin the key, and the root unless it owns the cache; hits only compare them. An owned cache

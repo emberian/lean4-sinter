@@ -276,7 +276,14 @@ def inferTypeImp (e : Expr) : MetaM Expr :=
     | .forallE ..    => checkInferTypeCache e (inferForallType e)
     | .lam ..        => checkInferTypeCache e (inferLambdaType e)
     | .letE ..       => checkInferTypeCache e (inferLambdaType e)
-  withIncRecDepth <| withInferTypeConfig (infer e)
+  match e with
+  -- These neither recurse nor consult the configuration, so they do not need contexts of their own.
+  | .const c []  => inferConstType c []
+  | .mvar mvarId => inferMVarType mvarId
+  | .fvar fvarId => inferFVarType fvarId
+  | .lit v       => return v.type
+  | .sort lvl    => return mkSort (mkLevelSucc lvl)
+  | _            => withIncRecDepth <| withInferTypeConfig (infer e)
 
 /--
 Return `LBool.true` if given level is always equivalent to universe level zero.

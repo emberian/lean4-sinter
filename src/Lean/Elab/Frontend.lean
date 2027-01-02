@@ -328,8 +328,8 @@ private def importPlan (file setupPath : System.FilePath) (overrides : Options)
   return some {imports := s.imports, opts := s.opts, trustLevel, level, arts := s.importArts}
 
 @[export lean_sinter_prepare]
-private unsafe def prepareCheckpoint (plan : Lean.Internal.ImportPlan) : IO Bool :=
-  plan.prepare getRegularInitAttrModIdxs
+private unsafe def prepareCheckpoint (plan : Lean.Internal.ImportPlan) (prefixOnly : Bool) : IO UInt8 :=
+  plan.prepare getRegularInitAttrModIdxs prefixOnly
 
 def runFrontend
     (input : String)

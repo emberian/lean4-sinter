@@ -8,6 +8,7 @@ prelude
 public import Lean.Meta.DiscrTree.Main
 import Init.Data.Range.Polymorphic.Iterators
 import Lean.Meta.FunInfo
+import Std.Data.HashMap.Basic
 public section
 namespace Lean
 
@@ -36,6 +37,23 @@ inductive ReduceMode where
 private def config : ConfigWithKey :=
   { transparency := .reducible, iota := false, proj := .no : Config }.toConfigWithKey
 
+/--
+Results computed during one comparison. The recursive path ordering asks for the same pairs of
+subterms again and again: without `less` its cost is exponential in the depth of the terms, and
+without `reduced` every visit of a subterm reduces it anew. The metavariable context and the
+configuration are those of the comparison, so nothing is kept beyond it.
+-/
+private structure Memo where
+  reduced : Std.HashMap Expr Expr := {}
+  less    : Std.HashMap (Expr × Expr) Bool := {}
+
+private abbrev M := StateRefT Memo MetaM
+
+/-- Comparisons of atoms are cheaper than a lookup. -/
+private def isAtom : Expr → Bool
+  | .app .. | .lam .. | .forallE .. | .letE .. | .proj .. | .mdata .. => false
+  | _ => true
+
 mutual
 
 /--
@@ -55,9 +73,9 @@ mutual
    - We ignore universe parameters at constants.
 -/
 partial def main (a b : Expr) (mode : ReduceMode := .none) : MetaM Bool := do
-  lt a b
+  lt a b |>.run' {}
 where
-  reduce (e : Expr) : MetaM Expr := do
+  reduce (e : Expr) : M Expr := do
     if e.hasLooseBVars then
       -- We don't reduce terms occurring inside binders.
       -- See issue #1841.
@@ -65,11 +83,18 @@ where
       -- Drawback: cost.
       return e
     else match mode with
-      | .reduce => DiscrTree.reduce e
-      | .reduceSimpleOnly => withConfigWithKey config <| DiscrTree.reduce e
+      | .reduce => memoReduce e (DiscrTree.reduce e)
+      | .reduceSimpleOnly => memoReduce e (withConfigWithKey config <| DiscrTree.reduce e)
       | .none => return e
 
-  lt (a b : Expr) : MetaM Bool := do
+  memoReduce (e : Expr) (k : MetaM Expr) : M Expr := do
+    if isAtom e then return (← k)
+    if let some r := (← get).reduced[e]? then return r
+    let r ← k
+    modify fun s => { s with reduced := s.reduced.insert e r }
+    return r
+
+  lt (a b : Expr) : M Bool := do
     if a == b then
       -- We used to have an "optimization" using only pointer equality.
       -- This was a bad idea, `==` is often much cheaper than `acLt`.
@@ -79,10 +104,15 @@ where
       lt a.mdataExpr! b
     else if b.isMData then
       lt a b.mdataExpr!
-    else
+    else if isAtom a && isAtom b then
       lpo (← reduce a) (← reduce b)
+    else
+      if let some r := (← get).less[(a, b)]? then return r
+      let r ← lpo (← reduce a) (← reduce b)
+      modify fun s => { s with less := s.less.insert (a, b) r }
+      return r
 
-  ltPair (a₁ a₂ b₁ b₂ : Expr) : MetaM Bool := do
+  ltPair (a₁ a₂ b₁ b₂ : Expr) : M Bool := do
     if (← lt a₁ b₁) then
       return true
     else if (← lt b₁ a₁) then
@@ -90,7 +120,7 @@ where
     else
       lt a₂ b₂
 
-  getParamsInfo (f : Expr) (numArgs : Nat) : MetaM (Array ParamInfo) := do
+  getParamsInfo (f : Expr) (numArgs : Nat) : M (Array ParamInfo) := do
     -- Ensure `f` does not have loose bound variables. This may happen in
     -- since we go inside binders without extending the local context.
     -- See `lexSameCtor` and `allChildrenLt`
@@ -100,7 +130,7 @@ where
     else
       return (← getFunInfoNArgs f numArgs).paramInfo
 
-  ltApp (a b : Expr) : MetaM Bool := do
+  ltApp (a b : Expr) : M Bool := do
     let aFn := a.getAppFn
     let bFn := b.getAppFn
     if (← lt aFn bFn) then
@@ -130,7 +160,7 @@ where
             return false
         return false
 
-  lexSameCtor (a b : Expr) : MetaM Bool :=
+  lexSameCtor (a b : Expr) : M Bool :=
     match a with
     -- Atomic
     | .bvar i ..    => return i < b.bvarIdx!
@@ -151,7 +181,7 @@ where
     -- See main function
     | .mdata ..         => unreachable!
 
-  allChildrenLt (a b : Expr) : MetaM Bool :=
+  allChildrenLt (a b : Expr) : M Bool :=
     match a with
     | .proj _ _ e ..    => lt e b
     | .app ..           =>
@@ -171,10 +201,10 @@ where
     | .letE _ _ v e ..  => lt v b <&&> lt e b
     | _ => return true
 
-  someChildGe (a b : Expr) : MetaM Bool :=
+  someChildGe (a b : Expr) : M Bool :=
     return !(← allChildrenLt a b)
 
-  lpo (a b : Expr) : MetaM Bool := do
+  lpo (a b : Expr) : M Bool := do
     checkSystem "Lean.Meta.acLt"
     -- Case 1: `a < b` if for some child `b_i` of `b`, we have `b_i >= a`
     if (← someChildGe b a) then

@@ -496,7 +496,12 @@ void preload_provider() {
 
 extern "C" obj_res lean_sinter_plan(obj_arg, obj_arg, obj_arg, uint32_t);
 extern "C" uint8_t lean_sinter_same_plan(obj_arg, obj_arg);
-extern "C" obj_res lean_sinter_prepare(obj_arg);
+extern "C" uint32_t lean_sinter_plan_len(obj_arg);
+extern "C" uint32_t lean_sinter_common_prefix(obj_arg, obj_arg);
+extern "C" obj_res lean_sinter_truncate_plan(obj_arg, uint32_t);
+extern "C" obj_res lean_sinter_worth_prefix(obj_arg, uint32_t);
+extern "C" obj_res lean_sinter_prepare(obj_arg, uint8_t);
+extern "C" obj_res lean_sinter_match_checkpoint(obj_arg);
 extern "C" obj_res lean_sinter_valid_roots();
 extern "C" obj_res lean_internal_get_option_overrides(obj_arg);
 extern "C" uint32_t lean_internal_get_believer_trust_level(obj_arg);
@@ -506,7 +511,30 @@ struct import_key {
     std::string env;
 
     bool matches(import_key const & other) const {
-        return env == other.env && lean_sinter_same_plan(plan.to_obj_arg(), other.plan.to_obj_arg());
+        return env == other.env &&
+            lean_sinter_same_plan(plan.to_obj_arg(), other.plan.to_obj_arg());
+    }
+
+    uint32_t plan_len() const {
+        return lean_sinter_plan_len(plan.to_obj_arg());
+    }
+
+    uint32_t common_prefix(import_key const & other) const {
+        if (env != other.env) return 0;
+        return lean_sinter_common_prefix(plan.to_obj_arg(), other.plan.to_obj_arg());
+    }
+
+    bool worth_prefix(uint32_t len) const {
+        object_ref r(lean_sinter_worth_prefix(plan.to_obj_arg(), len));
+        return io_result_is_ok(r.raw()) && unbox(io_result_get_value(r.raw()));
+    }
+
+    bool truncate(uint32_t len, import_key & out) const {
+        object_ref opt(lean_sinter_truncate_plan(plan.to_obj_arg(), len));
+        if (is_scalar(opt.raw())) return false;
+        out.plan = object_ref(cnstr_get(opt.raw(), 0), true);
+        out.env = env;
+        return true;
     }
 };
 
@@ -599,54 +627,86 @@ struct job_request {
     }
 };
 
-// A checkpoint that cannot handle a request returns the still unread
-// connection to the root. A leaf discovering stale files retires the route.
-bool pass_client(int channel, int client) {
-    alignas(cmsghdr) char data[CMSG_SPACE(sizeof(client))]{};
-    char marker = 0;
-    iovec io{&marker, 1};
+// Messages exchanged over each checkpoint's SOCK_SEQPACKET channel:
+//   0   : client fd (root -> checkpoint, or bounced back when unusable)
+//   'S' : stale checkpoint detected by a leaf or child (checkpoint -> root)
+//   'D' : exact checkpoint deferred extensions and is prefix-capable (checkpoint -> root)
+//   'F' : fork a child checkpoint inheriting this prefix state (root -> checkpoint)
+struct channel_msg {
+    char kind = 0;
+    uint8_t prefix_only = 0;
+    uint16_t reserved = 0;
+    uint32_t prefix_len = 0;
+};
+
+bool send_channel(int channel, channel_msg const & payload, int fd = -1) {
+    alignas(cmsghdr) char data[CMSG_SPACE(sizeof(fd))]{};
+    iovec io{const_cast<channel_msg *>(&payload), sizeof(payload)};
     msghdr msg{};
     msg.msg_iov = &io;
     msg.msg_iovlen = 1;
-    msg.msg_control = data;
-    msg.msg_controllen = sizeof(data);
-    auto c = CMSG_FIRSTHDR(&msg);
-    c->cmsg_level = SOL_SOCKET;
-    c->cmsg_type = SCM_RIGHTS;
-    c->cmsg_len = CMSG_LEN(sizeof(client));
-    memcpy(CMSG_DATA(c), &client, sizeof(client));
-    if (sendmsg(channel, &msg, MSG_NOSIGNAL | MSG_DONTWAIT) != 1) return false;
-    close(client);
+    if (fd >= 0) {
+        msg.msg_control = data;
+        msg.msg_controllen = sizeof(data);
+        auto c = CMSG_FIRSTHDR(&msg);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof(fd));
+        memcpy(CMSG_DATA(c), &fd, sizeof(fd));
+    }
+    if (sendmsg(channel, &msg, MSG_NOSIGNAL | MSG_DONTWAIT) != static_cast<ssize_t>(sizeof(payload)))
+        return false;
+    if (fd >= 0) close(fd);
     return true;
 }
 
-int take_client(int channel) {
-    int client;
-    alignas(cmsghdr) char data[CMSG_SPACE(sizeof(client))]{};
-    char marker;
-    iovec io{&marker, 1};
+bool pass_client(int channel, int client) {
+    return send_channel(channel, channel_msg{0, 0, 0, 0}, client);
+}
+
+bool send_signal(int channel, char kind) {
+    return send_channel(channel, channel_msg{kind, 0, 0, 0}, -1);
+}
+
+bool send_fork(int channel, int child_listener, bool prefix_only, uint32_t prefix_len) {
+    return send_channel(channel,
+        channel_msg{'F', static_cast<uint8_t>(prefix_only ? 1 : 0), 0, prefix_len}, child_listener);
+}
+
+bool recv_channel(int channel, channel_msg & out, int & fd_out) {
+    fd_out = -1;
+    alignas(cmsghdr) char data[CMSG_SPACE(sizeof(int))]{};
+    iovec io{&out, sizeof(out)};
     msghdr msg{};
     msg.msg_iov = &io;
     msg.msg_iovlen = 1;
     msg.msg_control = data;
     msg.msg_controllen = sizeof(data);
-    if (recvmsg(channel, &msg, MSG_CMSG_CLOEXEC) != 1) return -1;
-    if (marker == 'S') return -2;
+    ssize_t n = recvmsg(channel, &msg, MSG_CMSG_CLOEXEC);
+    if (n != static_cast<ssize_t>(sizeof(out)) || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)))
+        return false;
     auto c = CMSG_FIRSTHDR(&msg);
-    if (!c || c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
-        c->cmsg_len != CMSG_LEN(sizeof(client))) return -1;
-    memcpy(&client, CMSG_DATA(c), sizeof(client));
-    return client;
+    if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
+        c->cmsg_len == CMSG_LEN(sizeof(int))) {
+        memcpy(&fd_out, CMSG_DATA(c), sizeof(int));
+    }
+    return true;
 }
 
 using timer = std::chrono::steady_clock;
 struct route {
+    uint64_t id;
+    uint64_t parent_id;
     int channel;
     import_key key;
+    uint32_t prefix_len;
+    bool prefix_only;
+    bool prefix_capable;
     timer::time_point used;
     bool draining = false;
 
     void retire() {
+        if (draining) return;
         // Continue receiving cold requests until this checkpoint drains its queue.
         shutdown(channel, SHUT_WR);
         draining = true;
@@ -682,9 +742,10 @@ struct compiler_server {
     std::vector<candidate> waiting;
     std::vector<import_key> recent;
     std::set<pid_t> checkpoints;
+    std::vector<int> reject_channels;
     dependencies files;
     unsigned served = 0;
-    char const * pending_imports = nullptr;
+    uint64_t next_route_id = 1;
 
     void close_inherited() {
         close(events);
@@ -692,6 +753,7 @@ struct compiler_server {
         for (auto & [_, fd] : clients) close(fd);
         for (auto & r : pool) close(r.channel);
         for (auto & w : waiting) close(w.fd);
+        for (int ch : reject_channels) close(ch);
     }
 
     bool reap() {
@@ -710,6 +772,87 @@ struct compiler_server {
         return true;
     }
 
+    route * find_route(uint64_t id) {
+        for (auto & r : pool)
+            if (r.id == id) return &r;
+        return nullptr;
+    }
+
+    bool has_active_child(uint64_t id) const {
+        for (auto const & r : pool)
+            if (!r.draining && r.parent_id == id) return true;
+        return false;
+    }
+
+    bool is_ancestor(uint64_t ancestor_id, uint64_t node_id) {
+        uint64_t cur = node_id;
+        while (cur != 0) {
+            if (cur == ancestor_id) return true;
+            auto * r = find_route(cur);
+            if (!r) break;
+            cur = r->parent_id;
+        }
+        return false;
+    }
+
+    void touch_ancestors(uint64_t id, timer::time_point now) {
+        uint64_t cur = id;
+        while (cur != 0) {
+            auto * r = find_route(cur);
+            if (!r) break;
+            r->used = now;
+            cur = r->parent_id;
+        }
+    }
+
+    void retire_subtree(uint64_t root_id) {
+        std::vector<uint64_t> queue{root_id};
+        for (size_t i = 0; i < queue.size(); ++i) {
+            uint64_t cur = queue[i];
+            for (auto & r : pool) {
+                if (r.id == cur) {
+                    r.retire();
+                } else if (r.parent_id == cur) {
+                    r.retire();
+                    queue.push_back(r.id);
+                }
+            }
+        }
+    }
+
+    void retire_idle(timer::time_point now) {
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (auto & r : pool) {
+                if (r.draining || has_active_child(r.id)) continue;
+                auto ttl = r.prefix_only ? std::chrono::seconds(10) : std::chrono::seconds(3);
+                if (now - r.used > ttl) {
+                    r.retire();
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    bool retire_oldest_leaf(bool exact_only, uint64_t protected_id) {
+        route * oldest = nullptr;
+        for (auto & r : pool) {
+            if (r.draining || has_active_child(r.id)) continue;
+            if (exact_only && r.prefix_only) continue;
+            if (protected_id && is_ancestor(r.id, protected_id)) continue;
+            if (!oldest || r.used < oldest->used) oldest = &r;
+        }
+        if (!oldest) return false;
+        oldest->retire();
+        return true;
+    }
+
+    void remember(import_key key) {
+        if (recent.size() >= 64) recent.erase(recent.begin());
+        recent.push_back(std::move(key));
+    }
+
     // Only the leaf returns true. The parent reports the real exit status, even
     // when compilation calls IO.Process.exit or a client hangs up mid-job.
     bool spawn(int fd, job_request & job, import_key const * key = nullptr) {
@@ -720,23 +863,39 @@ struct compiler_server {
             if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(125);
             // Validate independently in each leaf. A large import graph can have
             // thousands of files. Serial stat walks here would block other forks.
-            bool stale = false;
+            bool fallback = false;
             if (key) {
-                job_request peek;
-                import_key request;
-                stale = !valid() || !peek.receive(fd, true) || !peek.classify(request) ||
-                    !request.matches(*key);
-                if (stale) {
+                if (!valid()) {
+                    fallback = true;
                     if (trace) std::cerr << "sinter-zygote: checkpoint stale " << parent << "\n";
-                    send(listener, "S", 1, MSG_DONTWAIT | MSG_NOSIGNAL);
-                } else if (served && trace) {
-                    std::cerr << "sinter-zygote: checkpoint hit " << parent << "\n";
+                    send_signal(listener, 'S');
+                } else {
+                    job_request peek;
+                    import_key request;
+                    uint8_t hit = 0;
+                    if (peek.receive(fd, true) && peek.classify(request) && request.env == key->env) {
+                        object_ref m(lean_sinter_match_checkpoint(request.plan.to_obj_arg()));
+                        if (io_result_is_ok(m.raw()))
+                            hit = static_cast<uint8_t>(unbox(io_result_get_value(m.raw())));
+                    }
+                    if (hit == 0) {
+                        // Checkpoint is healthy; this request diverged (e.g. transitive
+                        // importArts override or concurrent header edit). Fall back cleanly.
+                        fallback = true;
+                    } else if (hit == 1) {
+                        if (served && trace)
+                            std::cerr << "sinter-zygote: checkpoint hit " << parent << "\n";
+                    } else if (hit == 2) {
+                        if (trace)
+                            std::cerr << "sinter-zygote: trie-prefix hit " << parent << " "
+                                << key->plan_len() << "/" << request.plan_len() << "\n";
+                    }
                 }
             }
             close_inherited();
             if (sigprocmask(SIG_SETMASK, &original, nullptr) || !job.receive(fd)) _exit(125);
             close(fd);
-            if (stale) {
+            if (fallback) {
                 // Discard all inherited state before the job starts. Keep the
                 // client connection in the waiting parent and the same PID.
                 execv("/proc/self/exe", job.args.data());
@@ -754,22 +913,28 @@ struct compiler_server {
         return false;
     }
 
-    bool prepare(import_key const & key) {
-        if (!install_environment(key.env)) return false;
-        init_search_path();
-        lean::io_mark_end_initialization();
+    int prepare(import_key const & key, bool prefix_only, bool from_parent = false) {
+        if (!from_parent) {
+            if (!install_environment(key.env)) return -1;
+            init_search_path();
+            lean::io_mark_end_initialization();
+        }
+        size_t prev_parts = files.size();
         recording = &files;
         auto start = timer::now();
-        object_ref r(lean_sinter_prepare(key.plan.to_obj_arg()));
+        object_ref r(lean_sinter_prepare(key.plan.to_obj_arg(), prefix_only ? 1 : 0));
         recording = nullptr;
-        if (!io_result_is_ok(r.raw())) return false;
+        if (!io_result_is_ok(r.raw())) return -1;
+        int kind = static_cast<int>(unbox(io_result_get_value(r.raw())));
         if (trace) {
             auto us = std::chrono::duration_cast<std::chrono::microseconds>(timer::now() - start);
-            std::cerr << "sinter-zygote: checkpoint "
-                << (unbox(io_result_get_value(r.raw())) ? "finalized " : "deferred ")
-                << getpid() << " " << files.size() << " parts " << us.count() << " us\n";
+            char const * label = kind == 2 ? "prefix " : (kind == 1 ? "finalized " : "deferred ");
+            std::cerr << "sinter-zygote: checkpoint " << label << getpid() << " "
+                << files.size() << " parts";
+            if (from_parent) std::cerr << " (+" << (files.size() - prev_parts) << " delta)";
+            std::cerr << " " << us.count() << " us\n";
         }
-        return true;
+        return kind;
     }
 
     bool valid() {
@@ -779,26 +944,181 @@ struct compiler_server {
         return io_result_is_ok(r.raw()) && unbox(io_result_get_value(r.raw()));
     }
 
+    void serve_from_parent(job_request & job, import_key const & parent_key,
+            int child_listener, bool prefix_only, uint32_t prefix_len) {
+        bool parent_valid = valid();
+        if (!parent_valid) {
+            if (trace) std::cerr << "sinter-zygote: checkpoint stale " << getppid() << "\n";
+            send_signal(listener, 'S');
+        }
+        close_inherited();
+        listener = child_listener;
+        control = -1;
+        clients.clear();
+        pool.clear();
+        waiting.clear();
+        recent.clear();
+        checkpoints.clear();
+        reject_channels.clear();
+        served = 0;
+        events = signalfd(-1, &mask, SFD_CLOEXEC);
+        if (events < 0) { close(listener); _exit(125); }
+
+        if (!parent_valid) {
+            serve_checkpoint(job, nullptr, false, false);
+            return;
+        }
+
+        pollfd wait_fds[2] = {{events, POLLIN, 0}, {listener, POLLIN, 0}};
+        for (;;) {
+            int n = poll(wait_fds, 2, -1);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                close(events);
+                close(listener);
+                _exit(0);
+            }
+            if (wait_fds[0].revents && !reap()) {
+                close(events);
+                close(listener);
+                _exit(0);
+            }
+            if (wait_fds[1].revents) break;
+        }
+
+        channel_msg first_msg{};
+        int first_fd = -1;
+        if (!recv_channel(listener, first_msg, first_fd)) {
+            close(events);
+            close(listener);
+            _exit(0);
+        }
+        if (first_msg.kind == 'F') {
+            if (first_fd >= 0) reject_channels.push_back(first_fd);
+            serve_checkpoint(job, nullptr, false, false);
+            return;
+        }
+        if (first_msg.kind != 0 || first_fd < 0) {
+            if (first_fd >= 0) close(first_fd);
+            serve_checkpoint(job, nullptr, false, false);
+            return;
+        }
+
+        job_request peek;
+        import_key req_key;
+        import_key child_key;
+        bool ok = peek.receive(first_fd, true) && peek.classify(req_key) &&
+            req_key.env == parent_key.env;
+        if (ok) {
+            if (prefix_only) ok = req_key.truncate(prefix_len, child_key);
+            else child_key = std::move(req_key);
+        }
+        int kind = ok ? prepare(child_key, prefix_only, true) : -1;
+        if (kind < 0) {
+            if (!pass_client(listener, first_fd)) close(first_fd);
+            serve_checkpoint(job, nullptr, false, false);
+            return;
+        }
+        if (!prefix_only && kind == 0) send_signal(listener, 'D');
+        if (spawn(first_fd, job, &child_key)) return;
+        serve_checkpoint(job, &child_key, true, kind == 0 || kind == 2);
+    }
+
+    void serve_root_checkpoint(job_request & job, import_key key, bool prefix_only) {
+        int kind = prepare(key, prefix_only, false);
+        if (!prefix_only && kind == 0) send_signal(listener, 'D');
+        serve_checkpoint(job, kind >= 0 ? &key : nullptr, kind >= 0, kind == 0 || kind == 2);
+    }
+
+    void serve_checkpoint(job_request & job, import_key const * key, bool usable, bool prefix_capable) {
+        bool draining = false;
+        for (;;) {
+            if (draining && clients.empty() && checkpoints.empty() && reject_channels.empty()) break;
+            std::vector<pollfd> fds{{events, POLLIN, 0}, {draining ? -1 : listener, POLLIN, 0}};
+            for (auto & [_, fd] : clients) fds.push_back({fd, 0, 0});
+            size_t rej_index = fds.size();
+            for (int ch : reject_channels) fds.push_back({ch, POLLIN, 0});
+            if (poll(fds.data(), fds.size(), -1) < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            size_t index = 2;
+            for (auto & [pid, fd] : clients)
+                if (fds[index++].revents & (POLLHUP | POLLERR)) kill(pid, SIGKILL);
+            if (fds[0].revents && !reap()) break;
+            for (size_t i = reject_channels.size(); i-- > 0;) {
+                if (!fds[rej_index + i].revents) continue;
+                channel_msg m{};
+                int rfd = -1;
+                if (!recv_channel(reject_channels[i], m, rfd)) {
+                    close(reject_channels[i]);
+                    reject_channels.erase(reject_channels.begin() + i);
+                } else if (m.kind == 0 && rfd >= 0) {
+                    if (!pass_client(reject_channels[i], rfd)) close(rfd);
+                } else if (m.kind == 'F' && rfd >= 0) {
+                    reject_channels.push_back(rfd);
+                } else if (rfd >= 0) {
+                    close(rfd);
+                }
+            }
+            if (!draining && fds[1].revents) {
+                channel_msg msg{};
+                int fd = -1;
+                if (!recv_channel(listener, msg, fd)) {
+                    draining = true;
+                    continue;
+                }
+                if (msg.kind == 'F') {
+                    if (fd < 0) continue;
+                    if (!usable || !key || !prefix_capable || !single_threaded()) {
+                        reject_channels.push_back(fd);
+                        continue;
+                    }
+                    pid_t parent = getpid();
+                    pid_t pid = fork();
+                    if (pid == 0) {
+                        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(125);
+                        serve_from_parent(job, *key, fd, msg.prefix_only != 0, msg.prefix_len);
+                        return;
+                    }
+                    if (pid < 0) {
+                        reject_channels.push_back(fd);
+                        continue;
+                    }
+                    close(fd);
+                    checkpoints.insert(pid);
+                    continue;
+                }
+                if (msg.kind == 0 && fd >= 0) {
+                    if (!usable || !key || !single_threaded()) {
+                        if (!pass_client(listener, fd)) close(fd);
+                        continue;
+                    }
+                    if (spawn(fd, job, key)) return;
+                } else if (fd >= 0) {
+                    close(fd);
+                }
+            }
+        }
+        for (auto & [pid, fd] : clients) {
+            kill(pid, SIGKILL);
+            close(fd);
+        }
+        for (int ch : reject_channels) close(ch);
+        for (auto & pid : checkpoints) kill(pid, SIGKILL);
+        while (waitpid(-1, nullptr, 0) > 0 || errno == EINTR) {}
+        _exit(0);
+    }
+
     // Each checkpoint has a dedicated channel. No leaf ever reads the channel
     // or inherits a sibling's client socket. On eviction finish outstanding jobs.
-    void serve(job_request & job, import_key const * key = nullptr) {
-        bool usable = key && prepare(*key);
-        bool draining = false;
+    void serve(job_request & job) {
         auto mode = getenv("LAKE_SINTER_CHECKPOINTS");
         bool eager = mode && !strcmp(mode, "on");
-        bool cache = !key && (eager || (mode && !strcmp(mode, "auto")));
+        bool cache = eager || (mode && !strcmp(mode, "auto"));
         for (;;) {
-            if (draining && clients.empty()) break;
-            // Start the first Lake job from the small initial image. The
-            // single-threaded parent prepares mappings for later jobs while
-            // that child runs the ordinary importer in its own address space.
-            if (pending_imports && (served || !checkpoints.empty())) {
-                preload_regions(pending_imports, trace);
-                if (!single_threaded()) _exit(1);
-                pending_imports = nullptr;
-            }
             std::vector<pollfd> fds{{control, POLLIN, 0}, {events, POLLIN, 0},
-                {draining ? -1 : listener, POLLIN, 0}};
+                {listener, POLLIN, 0}};
             for (auto & [_, fd] : clients) fds.push_back({fd, 0, 0});
             for (auto & r : pool) fds.push_back({r.channel, POLLIN, 0});
             int timeout = waiting.empty() ? -1 : 1;
@@ -812,33 +1132,27 @@ struct compiler_server {
                 if (fds[index++].revents & (POLLHUP | POLLERR)) kill(pid, SIGKILL);
             if (fds[1].revents && !reap()) break;
             for (size_t i = pool.size(); i-- > 0;) {
-                if (!fds[index+i].revents) continue;
-                int fd = take_client(pool[i].channel);
-                if (fd == -2) {
-                    pool[i].retire();
-                } else if (fd < 0) {
+                if (!fds[index + i].revents) continue;
+                channel_msg msg{};
+                int fd = -1;
+                if (!recv_channel(pool[i].channel, msg, fd)) {
+                    retire_subtree(pool[i].id);
                     close(pool[i].channel);
                     pool.erase(pool.begin() + i);
-                } else {
-                    pool[i].retire();
+                } else if (msg.kind == 'S') {
+                    retire_subtree(pool[i].id);
+                } else if (msg.kind == 'D') {
+                    pool[i].prefix_capable = true;
+                } else if (msg.kind == 0 && fd >= 0) {
+                    retire_subtree(pool[i].id);
                     if (spawn(fd, job)) return;
+                } else if (fd >= 0) {
+                    close(fd);
                 }
             }
-            if (key) {
-                if (!fds[2].revents) continue;
-                int fd = take_client(listener);
-                if (fd < 0) { draining = true; continue; }
-                if (!usable || !single_threaded()) {
-                    if (!pass_client(listener, fd)) close(fd);
-                    continue;
-                }
-                if (spawn(fd, job, key)) return;
-                continue;
-            }
-            if (!waiting.empty() && waiting.front().deadline <= timer::now()) {
+            while (!waiting.empty() && waiting.front().deadline <= timer::now()) {
                 int fd = waiting.front().fd;
-                if (recent.size() == 16) recent.erase(recent.begin());
-                recent.push_back(std::move(waiting.front().key));
+                remember(std::move(waiting.front().key));
                 waiting.erase(waiting.begin());
                 if (spawn(fd, job)) return;
             }
@@ -862,69 +1176,200 @@ struct compiler_server {
             close(fd);
         }
         for (auto & r : pool) close(r.channel);
-        if (!key) {
-            unlink(path);
-            // Checkpoints may still be importing, with no jobs dispatched yet.
-            for (auto & pid : checkpoints) kill(pid, SIGKILL);
-        }
+        unlink(path);
+        // Checkpoints may still be importing, with no jobs dispatched yet.
+        for (auto & pid : checkpoints) kill(pid, SIGKILL);
         while (waitpid(-1, nullptr, 0) > 0 || errno == EINTR) {}
         _exit(0);
     }
 
-    bool route_job(int fd, import_key key, bool eager, job_request & job) {
+    int create_checkpoint(int current_fd, import_key cp_key, bool prefix_only, uint32_t prefix_len,
+            uint64_t parent_id, bool eager, job_request & job, bool & is_leaf) {
+        is_leaf = false;
+        auto now = timer::now();
+        if (parent_id) touch_ancestors(parent_id, now);
+        size_t max_exact = eager ? 4 : 2;
+        size_t max_total = eager ? 12 : 8;
+        size_t active_total = 0, active_exact = 0;
         for (auto & r : pool) {
-            if (!eager && !r.draining && timer::now() - r.used > std::chrono::seconds(1))
-                r.retire();
-            if (!r.draining && key.matches(r.key)) {
-                r.used = timer::now();
-                if (pass_client(r.channel, fd)) return false;
+            if (r.draining) continue;
+            ++active_total;
+            if (!r.prefix_only) ++active_exact;
+        }
+        if (!prefix_only && active_exact >= max_exact) {
+            if (retire_oldest_leaf(true, parent_id)) --active_total;
+        }
+        if (active_total >= max_total) {
+            retire_oldest_leaf(false, parent_id);
+        }
+        route * p = parent_id ? find_route(parent_id) : nullptr;
+        if (p && p->draining) { p = nullptr; parent_id = 0; }
+
+        int pair[2];
+        if (pool.size() >= max_total * 2 || !single_threaded() ||
+            socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) < 0)
+            return -1;
+
+        if (p) {
+            if (!send_fork(p->channel, pair[1], prefix_only, prefix_len)) {
+                close(pair[0]);
+                close(pair[1]);
+                return -1;
+            }
+            touch_ancestors(parent_id, now);
+        } else {
+            pid_t root_pid = getpid();
+            pid_t pid = fork();
+            if (pid == 0) {
+                if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != root_pid) _exit(125);
+                close_inherited();
+                close(pair[0]);
+                close(current_fd);
+                int signals = signalfd(-1, &mask, SFD_CLOEXEC);
+                if (signals < 0) _exit(125);
+                compiler_server child{mask, original, signals, pair[1], -1, trace};
+                child.serve_root_checkpoint(job, std::move(cp_key), prefix_only);
+                is_leaf = true;
+                return -1;
+            }
+            close(pair[1]);
+            if (pid < 0) { close(pair[0]); return -1; }
+            checkpoints.insert(pid);
+        }
+
+        uint64_t id = next_route_id++;
+        pool.push_back({id, parent_id, pair[0], std::move(cp_key), prefix_len,
+            prefix_only, prefix_only, now, false});
+        return pair[0];
+    }
+
+    bool route_job(int fd, import_key key, bool eager, job_request & job) {
+        auto now = timer::now();
+        if (!eager) retire_idle(now);
+
+        uint32_t req_len = key.plan_len();
+        route * exact_match = nullptr;
+        uint64_t best_prefix_id = 0;
+        uint32_t best_len = 0;
+        bool best_is_prefix_only = false;
+
+        for (auto & r : pool) {
+            if (r.draining) continue;
+            if (!r.prefix_only && key.matches(r.key)) {
+                exact_match = &r;
+                break;
+            }
+            if (r.prefix_capable && r.prefix_len <= req_len &&
+                key.common_prefix(r.key) == r.prefix_len) {
+                if (r.prefix_len > best_len ||
+                    (r.prefix_len == best_len && r.prefix_only && !best_is_prefix_only)) {
+                    best_prefix_id = r.id;
+                    best_len = r.prefix_len;
+                    best_is_prefix_only = r.prefix_only;
+                }
+            }
+        }
+
+        if (exact_match) {
+            touch_ancestors(exact_match->id, now);
+            if (pass_client(exact_match->channel, fd)) return false;
+            return spawn(fd, job);
+        }
+
+        bool seen_exact = std::any_of(waiting.begin(), waiting.end(),
+            [&](auto & w) { return key.matches(w.key); }) ||
+            std::any_of(recent.begin(), recent.end(),
+            [&](auto & prior) { return key.matches(prior); });
+
+        if (seen_exact) {
+            bool is_leaf = false;
+            int ch = create_checkpoint(fd, key, false, req_len, best_prefix_id, eager, job, is_leaf);
+            if (is_leaf) return true;
+            if (ch >= 0) {
+                uint64_t new_id = pool.back().id;
+                if (!pass_client(ch, fd)) {
+                    retire_subtree(new_id);
+                    return spawn(fd, job);
+                }
+                for (size_t i = waiting.size(); i-- > 0;) {
+                    if (key.matches(waiting[i].key) && pass_client(ch, waiting[i].fd))
+                        waiting.erase(waiting.begin() + i);
+                }
+                remember(std::move(key));
+                return false;
+            }
+        }
+
+        // Look for a shared import prefix strictly longer than our best active prefix checkpoint.
+        uint32_t target_len = best_len;
+        for (auto const & w : waiting) {
+            uint32_t k = key.common_prefix(w.key);
+            if (k > target_len) target_len = k;
+        }
+        for (auto const & prior : recent) {
+            uint32_t k = key.common_prefix(prior);
+            if (k > target_len) target_len = k;
+        }
+        for (auto const & r : pool) {
+            if (r.draining) continue;
+            uint32_t k = key.common_prefix(r.key);
+            if (k > target_len) target_len = k;
+        }
+
+        if (target_len > best_len && key.worth_prefix(target_len)) {
+            import_key prefix_key;
+            if (key.truncate(target_len, prefix_key)) {
+                bool is_leaf = false;
+                int ch = create_checkpoint(fd, prefix_key, true, target_len, best_prefix_id, eager, job, is_leaf);
+                if (is_leaf) return true;
+                if (ch >= 0) {
+                    uint64_t new_id = pool.back().id;
+                    if (!pass_client(ch, fd)) {
+                        retire_subtree(new_id);
+                        return spawn(fd, job);
+                    }
+                    for (size_t i = waiting.size(); i-- > 0;) {
+                        if (waiting[i].key.common_prefix(prefix_key) == target_len &&
+                            pass_client(ch, waiting[i].fd)) {
+                            remember(std::move(waiting[i].key));
+                            waiting.erase(waiting.begin() + i);
+                        }
+                    }
+                    remember(std::move(key));
+                    return false;
+                }
+            }
+        }
+
+        if (best_prefix_id) {
+            if (auto * bp = find_route(best_prefix_id); bp && !bp->draining) {
+                touch_ancestors(bp->id, now);
+                remember(std::move(key));
+                if (pass_client(bp->channel, fd)) return false;
                 return spawn(fd, job);
             }
         }
-        // Give concurrently submitted siblings a short window to pair up.
-        // A singleton doesn't retain a private copy of its entire import graph.
-        auto peer = std::find_if(waiting.begin(), waiting.end(),
-            [&](auto & w) { return key.matches(w.key); });
-        if (!eager && peer == waiting.end() && std::none_of(recent.begin(), recent.end(),
-                [&](auto & prior) { return key.matches(prior); })) {
-            waiting.push_back({fd, std::move(key), timer::now() + std::chrono::milliseconds(3)});
-            return false;
-        }
-        // Bound both live and retiring checkpoints. Auto mode favors small
-        // working sets, especially for long chains with isolated sibling pairs.
-        size_t limit = eager ? 4 : 2;
-        size_t active = 0;
-        route * oldest = nullptr;
-        for (auto & r : pool) {
-            if (r.draining) continue;
-            ++active;
-            if (!oldest || r.used < oldest->used) oldest = &r;
-        }
-        if (oldest && active >= limit) oldest->retire();
-        int pair[2];
-        if (pool.size() >= limit * 2 || !single_threaded() ||
-            socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) < 0)
+
+        if (eager) {
+            bool is_leaf = false;
+            int ch = create_checkpoint(fd, key, false, req_len, 0, eager, job, is_leaf);
+            if (is_leaf) return true;
+            if (ch >= 0) {
+                uint64_t new_id = pool.back().id;
+                if (!pass_client(ch, fd)) {
+                    retire_subtree(new_id);
+                    return spawn(fd, job);
+                }
+                remember(std::move(key));
+                return false;
+            }
             return spawn(fd, job);
-        pid_t parent = getpid();
-        pid_t pid = fork();
-        if (pid == 0) {
-            if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(125);
-            close_inherited();
-            close(pair[0]);
-            close(fd);
-            int signals = signalfd(-1, &mask, SFD_CLOEXEC);
-            if (signals < 0) _exit(125);
-            compiler_server child{mask, original, signals, pair[1], -1, trace};
-            child.serve(job, &key);
-            return true;
         }
-        close(pair[1]);
-        if (pid < 0) { close(pair[0]); return spawn(fd, job); }
-        checkpoints.insert(pid);
-        pool.push_back({pair[0], std::move(key), timer::now()});
-        if (peer != waiting.end() && pass_client(pair[0], peer->fd)) waiting.erase(peer);
-        if (pass_client(pair[0], fd)) return false;
-        return spawn(fd, job);
+
+        // Give concurrently submitted siblings a short window to pair up on an exact
+        // header or shared import prefix before spawning directly from root.
+        waiting.push_back({fd, std::move(key), now + std::chrono::milliseconds(3)});
+        return false;
     }
 };
 
@@ -965,15 +1410,15 @@ struct zygote_endpoint {
 void serve_zygote(zygote_endpoint & ep, char const * path, char const * imports, job_request & job) {
     bool trace = getenv("LEAN_SINTER_ZYGOTE_TRACE");
     preload_provider();
-    bool defer_imports = ep.control >= 0;
-    if (!defer_imports) preload_regions(imports, trace);
+    // Preload requested toolchain regions once right before entering the
+    // accept loop so job #1 and jobs #2..N all fork immediately with Init warm.
+    preload_regions(imports, trace);
     if (!single_threaded()) {
         std::cerr << "sinter-zygote: refusing to fork a multithreaded process\n";
         _exit(1);
     }
     if (ep.control < 0) ep.open(path);
     compiler_server server{ep.mask, ep.original, ep.events, ep.listener, ep.control, trace, path};
-    if (defer_imports) server.pending_imports = imports;
     server.serve(job);
 }
 }

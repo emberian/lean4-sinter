@@ -14,6 +14,7 @@ add_library(
   elab_environment.cpp
   init_attribute.cpp
   const_cache.cpp
+  meta_accel.cpp
   llvm.cpp
   ir_interpreter.cpp
   instantiate_mvars.cpp

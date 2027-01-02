@@ -451,16 +451,15 @@ equality. Keep the hash used by the serialized root map independent of this enco
   | .arrow => 5
   | .proj s i n => (mixHash (mixHash s.hash i.toUInt64) n.toUInt64 <<< 3) ||| 6
 
-private structure Transition where
-  word : UInt64
-  index : Nat
-  deriving Inhabited
+-- Memoize successful transitions at wide nodes per thread without global
+-- IO.Ref contention or heap allocation. Only numeric hints survive a query;
+-- address reuse, concurrent replacement and collisions all fall back to the
+-- sorted children after checking index bounds and the actual key.
+@[extern "lean_discr_tree_hint_get"]
+private opaque hintGet (key word : UInt64) : BaseIO USize
 
--- Memoize successful transitions at wide nodes, including forced module merges. Only numeric
--- hints survive a query. Address reuse, concurrent replacement and hash collisions all fall
--- back to the sorted children after checking the index and the actual key.
-private builtin_initialize transitions : Array (IO.Ref Transition) ←
-  (Array.range 256).mapM fun _ => IO.mkRef default
+@[extern "lean_discr_tree_hint_set"]
+private opaque hintSet (key word : UInt64) (index : USize) : BaseIO Unit
 
 private def findEdge? (cs : Array (Key × Trie α)) (k : Key) : MetaM (Option (Trie α)) := do
   let word := keyWord k
@@ -469,21 +468,20 @@ private def findEdge? (cs : Array (Key × Trie α)) (k : Key) : MetaM (Option (T
       if keyWord key == word && key == k then return some child
     return none
   let addr := unsafe (ptrAddrUnsafe cs).toUInt64
-  let some slot := transitions[(mixHash addr word &&& 255).toNat]? | unreachable!
-  let hint ← slot.get
-  if hint.word == word then
-    if h : hint.index < cs.size then
-      let (key, child) := cs[hint.index]
-      if key == k then return some child
+  let key := mixHash addr word
+  let hint ← hintGet key word
+  if h : hint.toNat < cs.size then
+    let (k', child) := cs[hint.toNat]
+    if k' == k then return some child
   let mut lo := 0
   let mut hi := cs.size
   while lo < hi do
     let mid := (lo + hi) / 2
-    let (key, child) := cs[mid]!
-    if keyWord key == word && key == k then
-      slot.set { word, index := mid }
+    let (k', child) := cs[mid]!
+    if keyWord k' == word && k' == k then
+      hintSet key word mid.toUSize
       return some child
-    if key < k then lo := mid + 1 else hi := mid
+    if k' < k then lo := mid + 1 else hi := mid
   return none
 
 private def getStarResult (d : DiscrTree α) : Array α :=

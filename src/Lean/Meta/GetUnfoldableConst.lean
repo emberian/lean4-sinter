@@ -7,8 +7,46 @@ module
 prelude
 public import Lean.Meta.Basic
 public import Lean.Meta.Match.MatchPatternAttr
+import all Lean.Environment
+import all Lean.ReducibilityAttrs
 public section
 namespace Lean.Meta
+
+@[extern "lean_meta_fact_get"]
+private opaque statusFactGet (kind : UInt8) (entries : @& Array (Array (Name × ReducibilityStatus)))
+    (extra : @& SMap Name ReducibilityStatus) (n : @& Name) : BaseIO UInt8
+@[extern "lean_meta_fact_set"]
+private opaque statusFactSet (kind : UInt8) (entries : @& Array (Array (Name × ReducibilityStatus)))
+    (extra : @& SMap Name ReducibilityStatus) (n : @& Name) (val : UInt8) : BaseIO Unit
+
+/--
+`getReducibilityStatusCore`, remembering the status of imported constants. It only depends on the
+imported entries of `reducibilityCoreExt` and the state of `reducibilityExtraExt`, which also holds
+scoped and local attributes.
+-/
+private def getStatus (env : Environment) (n : Name) : BaseIO ReducibilityStatus := do
+  let extra := reducibilityExtraExt.getState env
+  -- safety: as in `PersistentEnvExtension.getModuleEntries`
+  let entries := unsafe
+    (reducibilityCoreExt.toEnvExtension.getStateImpl env.base.private.extensions).importedEntries
+  match ← statusFactGet 1 entries extra n with
+  | 1 => return .reducible
+  | 2 => return .semireducible
+  | 3 => return .irreducible
+  | 4 => return .implicitReducible
+  | 5 => return .instanceReducible
+  | _ =>
+    let heartbeats ← IO.getNumHeartbeats
+    let status := getReducibilityStatusCore env n
+    if env.isImportedConst n then
+      statusFactSet 1 entries extra n <| match status with
+        | .reducible => 1
+        | .semireducible => 2
+        | .irreducible => 3
+        | .implicitReducible => 4
+        | .instanceReducible => 5
+      IO.setNumHeartbeats heartbeats
+    return status
 
 /--
 Implements the `TransparencyMode` hierarchy for unfolding decisions.
@@ -18,9 +56,9 @@ def canUnfoldDefault (cfg : Config) (info : ConstantInfo) : CoreM Bool := do
   match cfg.transparency with
   | .none => return false
   | .all  => return true
-  | .default => return !(← isIrreducible info.name)
+  | .default => return (← getStatus (← getEnv) info.name) != .irreducible
   | m =>
-    let status ← getReducibilityStatus info.name
+    let status ← getStatus (← getEnv) info.name
     if status == .reducible then
       return true
     else if status == .instanceReducible && (m == .instances || m == .implicit) then
@@ -76,7 +114,13 @@ This is part of the implementation of `whnf`.
 External users wanting to look up names should be using `Lean.getConstInfo`.
 -/
 def getUnfoldableConst? (constName : Name) : MetaM (Option ConstantInfo) := do
-  let some ainfo := (← getEnv).findAsync? constName | throwUnknownConstantAt (← getRef) constName
+  let env ← getEnv
+  -- Imported constants are complete, so there is no need to allocate the tasks of an
+  -- `AsyncConstantInfo`. This is the lookup `findAsync?` starts with.
+  if let some info := env.base.get env |>.constants.map₁.findConstCached? constName then
+    let .defnInfo _ := info | return none
+    return if (← canUnfold info) then some info else none
+  let some ainfo := env.findAsync? constName | throwUnknownConstantAt (← getRef) constName
   match ainfo.kind with
   | .thm => return none
   | .defn => if (← canUnfold ainfo.toConstantInfo) then return ainfo.toConstantInfo else return none
