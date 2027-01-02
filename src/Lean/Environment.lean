@@ -2795,6 +2795,14 @@ private def checkImportConflicts (s : ImportState) (imports : Array Import)
         else if !subsumesInfo find? winner c then
           throwAlreadyImported s i₀ i dup.name
 
+/--
+Keeps `regions` mapped until the process exits, even if they are freed. Caches may only refer to
+imported objects while no region can be unmapped (`has_freeable_regions`), so this should be called on
+the regions of every environment that is never freed.
+-/
+@[extern "lean_compacted_regions_pin"]
+opaque Internal.pinRegions (regions : @& Array CompactedRegion) : BaseIO Unit
+
 private def makeImportBase (s : ImportState) (imports : Array Import) (trustLevel : UInt32)
     (leakEnv : Bool) (level : OLeanLevel) (isModule loadIRSig : Bool) : IO Environment := do
   let modules := s.moduleNames.filterMap (s.moduleNameMap[·]?)
@@ -2867,6 +2875,7 @@ private def makeImportBase (s : ImportState) (imports : Array Import) (trustLeve
     serverBaseExts
   }
   if leakEnv then
+    Internal.pinRegions privateBase.header.regions
     /- Mark persistent a first time before `finalizePersistentExtensions`, which
        avoids costly MT markings when e.g. an interpreter closure (which
        contains the environment) is put in an `IO.Ref`. This can happen in e.g.

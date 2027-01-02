@@ -6,7 +6,10 @@ Authors: Leonardo de Moura, Gabriel Ebner, Sebastian Ullrich
 
 .olean serialization and deserialization.
 */
+#include <atomic>
+#include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <utility>
 #include <string>
@@ -421,6 +424,35 @@ static object * mk_compacted_region(b_obj_arg ofname, object * root,
     return r;
 }
 
+// Regions are unmapped by `lean_compacted_region_free` unless they are pinned. Caches that own or
+// name objects beyond the lifetime of an environment may only do so while every region is pinned.
+static std::atomic<size_t> g_num_freeable_regions(0);
+static std::mutex g_pinned_regions_mutex;
+// by buffer; never destroyed, as regions outlive static destructors
+static std::unordered_set<char *> & pinned_regions() {
+    static auto * s = new std::unordered_set<char *>();
+    return *s;
+}
+
+bool has_freeable_regions() {
+    return g_num_freeable_regions.load(std::memory_order_acquire) != 0;
+}
+
+/* pinRegions (regions : @& Array CompactedRegion) : BaseIO Unit
+
+   Keeps the regions mapped until the process exits; `CompactedRegion.free` ignores them. */
+extern "C" LEAN_EXPORT obj_res lean_compacted_regions_pin(b_obj_arg regions) {
+    size_t n = lean_array_size(regions);
+    std::lock_guard<std::mutex> guard(g_pinned_regions_mutex);
+    auto & pinned = pinned_regions();
+    pinned.reserve(pinned.size() + n);
+    size_t num_new = 0;
+    for (size_t i = 0; i < n; i++)
+        num_new += pinned.insert(region_buffer(lean_array_get_core(regions, i))).second;
+    g_num_freeable_regions.fetch_sub(num_new, std::memory_order_release);
+    return box(0);
+}
+
 // Implements `Lean.CompactedRegion.read`. Loads a compacted region from disk. `odep_regions`
 // carries `CompactedRegion`s whose address ranges must be known to resolve cross-region pointers
 // in this file. Returns `(α × CompactedRegion)`, where `α` is the type the Lean caller asks the
@@ -600,6 +632,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
             std::move(dep_regions),
             std::move(lib_relocs), std::move(closure_offsets));
         object * mod = reader.read();
+        g_num_freeable_regions.fetch_add(1, std::memory_order_release);
         object * pair = alloc_cnstr(0, 2, 0);
         cnstr_set(pair, 0, mod);
         // The Lean region is framed by its whole mapping (`buffer`, `base_addr` = the mapped-at
@@ -616,14 +649,19 @@ namespace sinter { void before_region_free(); }
 void clear_closed_caches();
 namespace ir { void reset_sinter_meta(); }
 void const_cache_before_region_free();
-void meta_accel_before_region_free();
 
 extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region) {
+    {
+        std::lock_guard<std::mutex> guard(g_pinned_regions_mutex);
+        if (pinned_regions().count(region_buffer(region))) {
+            lean_dec_ref(region);
+            return lean_io_result_mk_ok(lean_box(0));
+        }
+    }
     sinter::before_region_free();
     clear_closed_caches();
     ir::reset_sinter_meta();
     const_cache_before_region_free();
-    meta_accel_before_region_free();
     char * buffer = region_buffer(region);
     size_t full_sz = region_size(region);
     bool is_mmap = lean_ctor_get_uint8(region, sizeof(void*) * 5) != 0;
@@ -647,6 +685,7 @@ extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region) {
     } else {
         free_sized(buffer, full_sz);
     }
+    g_num_freeable_regions.fetch_sub(1, std::memory_order_release);
     return lean_io_result_mk_ok(lean_box(0));
 }
 

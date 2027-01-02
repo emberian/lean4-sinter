@@ -60,6 +60,7 @@ functions, which have a (relatively) homogeneous ABI that we can use without run
 #include "runtime/array_ref.h"
 #include "kernel/trace.h"
 #include "library/constants.h"
+#include "library/module.h"
 #include "library/time_task.h"
 #include "library/ir_types.h"
 #include "library/ir_tier0.h"
@@ -513,10 +514,19 @@ std::shared_mutex * g_native_symbol_cache_mutex;
 /* getImportedDeclModule (env : Environment) (declName : Name) : Name */
 extern "C" obj_res lean_get_imported_decl_module(obj_arg env, obj_arg fn);
 
+/* A copy of `n` that is not part of a region which may be unmapped while the tables above still hold it. */
+static name table_key(name const & n) {
+    if (n.is_anonymous() || !has_freeable_regions()) return n;
+    name p = table_key(n.get_prefix());
+    if (n.is_string()) return name(p, string_ref(n.get_string().to_std_string()));
+    nat const & i = n.get_numeral();
+    return name(p, i.is_small() ? i : nat(i.to_mpz()));
+}
+
 /* markNonNativeModule (mod : @& Name) : BaseIO Unit */
 extern "C" LEAN_EXPORT obj_res lean_mark_non_native_module(b_obj_arg mod) {
     std::unique_lock<std::shared_mutex> lock(*g_native_symbol_cache_mutex);
-    g_non_native_modules->insert({TO_REF(name, mod), true});
+    g_non_native_modules->insert({table_key(TO_REF(name, mod)), true});
     return box(0);
 }
 
@@ -744,7 +754,7 @@ struct sinter_thread_cache {
     }
 
     entry * lookup(sinter_meta_cache & cache, decl const & d) {
-        // A nested interpreter can already have switched generations.
+        // This thread fills its slots from a newer generation only once `cache` is retired.
         if (cache.m_retired.load(std::memory_order_acquire)) return nullptr;
         auto & slot = m_slots[(reinterpret_cast<size_t>(d.raw()) >> 3) & (capacity - 1)];
         if (slot && slot->m_key == d.raw()) return slot;
@@ -820,6 +830,9 @@ struct sinter_dispatch {
     struct warmup_slot { entry * m_key = nullptr; unsigned m_count = 0; };
     warmup_slot m_warmup_inline[inline_warmup_cap]{};
     std::unique_ptr<std::unordered_map<entry *, unsigned>> m_warmup_overflow;
+    // The generation of the first shared lookup, for the lifetime of the interpreter: its frames, symbols
+    // and counters point to entries, and its stack can contain code pinned by it. Once retired, it
+    // serves the entries already found but no new ones.
     std::shared_ptr<cache> m_shared;
     std::unique_ptr<cache> m_local;
     std::unique_ptr<std::unordered_map<entry *, size_t>> m_hits;
@@ -903,8 +916,7 @@ struct sinter_dispatch {
         // shared work counter on short imports. Hot callers link them too.
         if (arity > 16 || (!arity && m_automatic)) return nullptr;
         if (!lean_is_persistent(d.raw())) return local(d);
-        if (!m_shared || m_shared->m_retired.load(std::memory_order_acquire))
-            m_shared = g_sinter_thread.acquire();
+        if (!m_shared) m_shared = g_sinter_thread.acquire();
         return g_sinter_thread.lookup(*m_shared, d);
     }
 
@@ -996,7 +1008,7 @@ class interpreter {
         // be backtracked, this cache needs to be local as well.
         decl m_decl;
         native_symbol_cache_entry m_native;
-        // This interpreter keeps the owning cache alive. Never publish
+        // `sinter_dispatch` keeps the owning cache alive. Never publish
         // the entry in the process-wide native symbol cache.
         mutable sinter_meta_cache::entry * m_jit = nullptr;
     };
@@ -1477,27 +1489,23 @@ private:
         sinter_meta_cache::entry * jit = nullptr;
         if (m_sinter) {
             if (auto * cached = sym ? sym->m_jit : nullptr) {
-                if (!cached->m_shared || (m_sinter->m_shared && !m_sinter->m_shared->m_retired.load(std::memory_order_acquire))) {
-                    auto st = cached->m_state.load(std::memory_order_acquire);
-                    if (LEAN_LIKELY(!m_sinter->m_trace)) {
-                        if (st == sinter_meta_cache::ready) {
-                            get_frame().m_jit = cached;
-                            check_system();
-                            return invoke_sinter(*cached, cached->m_addr);
-                        }
-                        if (st == sinter_meta_cache::declined) {
-                            get_frame().m_jit = cached;
-                            if (void * code = tier0(*cached)) return run_tier0(code);
-                            fn_body const & b = decl_fun_body(d);
-                            m_arg_stack.resize(get_frame().m_arg_bp + decl_max_var(d).get_small_value());
-                            m_jp_stack.resize(get_frame().m_jp_bp + decl_max_jp(d).get_small_value());
-                            return eval_body(b, cached);
-                        }
+                auto st = cached->m_state.load(std::memory_order_acquire);
+                if (LEAN_LIKELY(!m_sinter->m_trace)) {
+                    if (st == sinter_meta_cache::ready) {
+                        get_frame().m_jit = cached;
+                        check_system();
+                        return invoke_sinter(*cached, cached->m_addr);
                     }
-                    jit = cached;
-                } else if (sym) {
-                    sym->m_jit = nullptr;
+                    if (st == sinter_meta_cache::declined) {
+                        get_frame().m_jit = cached;
+                        if (void * code = tier0(*cached)) return run_tier0(code);
+                        fn_body const & b = decl_fun_body(d);
+                        m_arg_stack.resize(get_frame().m_arg_bp + decl_max_var(d).get_small_value());
+                        m_jp_stack.resize(get_frame().m_jp_bp + decl_max_jp(d).get_small_value());
+                        return eval_body(b, cached);
+                    }
                 }
+                jit = cached;
             }
         }
         fn_body const & b = decl_fun_body(d);
@@ -1605,7 +1613,7 @@ private:
                 }
             }
         }
-        g_native_symbol_cache->insert({ fn, e_new.m_native });
+        g_native_symbol_cache->insert({ table_key(fn), e_new.m_native });
         return m_symbol_cache.emplace(fn, std::move(e_new)).first->second;
     }
 

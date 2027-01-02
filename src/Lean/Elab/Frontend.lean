@@ -227,7 +227,8 @@ private unsafe def loadIncrSnapshot (fname : System.FilePath) :
   for t in chunkTasks do
     depRegions := depRegions ++ (← IO.ofExcept t.get)
   -- The snapshot region itself references every loaded dep region.
-  let (data, _region) ← CompactedRegion.read (α := IncrSnapshot) fname depRegions
+  let (data, region) ← CompactedRegion.read (α := IncrSnapshot) fname depRegions
+  Lean.Internal.pinRegions (depRegions.push region)
   return data
 
 /--

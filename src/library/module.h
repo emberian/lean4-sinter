@@ -15,4 +15,8 @@ Authors: Leonardo de Moura, Gabriel Ebner, Sebastian Ullrich
 namespace lean {
 /** \brief Store module using \c env. */
 LEAN_EXPORT void write_module(elab_environment const & env, std::string const & olean_fn);
+
+/** \brief Whether a mapped region may still be unmapped. If not, every persistent object lives until the process
+    exits, and so does everything that an object in use refers to in a region. */
+bool has_freeable_regions();
 }

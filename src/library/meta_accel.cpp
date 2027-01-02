@@ -2,21 +2,24 @@
 Copyright (c) 2027 Lean FRO, LLC. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 */
-#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <lean/lean.h>
 #include "runtime/alloc.h"
+#include "library/module.h"
 
+/*
+Both tables below hold references on behalf of their thread, which releases them when it replaces an
+entry or ends. Another thread may be unmapping a region then, and could not release them itself, as
+their counts need not be atomic. So nothing is recorded while `has_freeable_regions()`: an entry never
+refers to memory that can go away, and remains valid for as long as the process runs.
+*/
 
 namespace lean {
 extern "C" uint8_t lean_level_eq(lean_object * l1, lean_object * l2);
 
 namespace {
-// Incremented before a region is unmapped. Table entries from before may refer to objects in it.
-std::atomic<size_t> g_epoch(0);
-
 /*
 Facts about imported constants that the elaborator would otherwise derive at every step.
 
@@ -35,7 +38,6 @@ struct fact_table {
     static constexpr unsigned log_num_slots = 10;
     lean_object * m_a = nullptr;
     lean_object * m_b = nullptr;
-    size_t        m_epoch = 0;
     uint32_t      m_gen = 0;
     slot          m_slots[1 << log_num_slots] = {};
 
@@ -43,13 +45,11 @@ struct fact_table {
         return m_slots[((reinterpret_cast<uintptr_t>(n) >> 3) * 0x9E3779B97F4A7C15ull) >> (64 - log_num_slots)];
     }
 
-    // The old owners may contain objects of an unmapped region after `g_epoch` changed.
     void release() {
-        if (m_a && m_epoch == g_epoch.load()) {
+        if (m_a) {
             lean_dec(m_a);
             lean_dec(m_b);
         }
-        m_a = m_b = nullptr;
     }
 
     void restart(lean_object * a, lean_object * b) {
@@ -58,7 +58,6 @@ struct fact_table {
         release();
         m_a = a;
         m_b = b;
-        m_epoch = g_epoch.load();
         if (++m_gen == 0) {
             memset(m_slots, 0, sizeof(m_slots));
             m_gen = 1;
@@ -90,19 +89,15 @@ constexpr unsigned log_num_slots = 11;
 
 struct instance_table {
     instance_slot * m_slots = nullptr;
-    size_t m_epoch = 0;
 
-    void reset(size_t epoch) {
-        // Counting references would read the unmapped objects, so this leaks the old entries.
-        free(m_slots);
+    void allocate() {
         m_slots = static_cast<instance_slot *>(calloc(size_t(1) << log_num_slots, sizeof(instance_slot)));
         if (!m_slots)
             lean_internal_panic_out_of_memory();
-        m_epoch = epoch;
     }
 
     ~instance_table() {
-        if (m_slots && m_epoch == g_epoch.load()) {
+        if (m_slots) {
             for (size_t i = 0; i < (size_t(1) << log_num_slots); i++) {
                 if (m_slots[i].m_e) {
                     lean_dec(m_slots[i].m_us);
@@ -140,17 +135,12 @@ bool levels_eq(b_lean_obj_arg us, b_lean_obj_arg vs) {
 }
 }
 
-/* Forgets everything that may refer to a region that is about to be unmapped. */
-void meta_accel_before_region_free() {
-    g_epoch.fetch_add(1);
-}
-
 /* factGet (kind : UInt8) (a : @& α) (b : @& β) (n : @& Name) : BaseIO UInt8
 
    The recorded fact, or zero. */
 extern "C" LEAN_EXPORT uint8_t lean_meta_fact_get(uint8_t k, b_lean_obj_arg a, b_lean_obj_arg b, b_lean_obj_arg n) {
     fact_table * t = g_facts[k].get();
-    if (!t || t->m_a != a || t->m_b != b || t->m_epoch != g_epoch.load(std::memory_order_relaxed))
+    if (!t || t->m_a != a || t->m_b != b)
         return 0;
     fact_table::slot & s = t->probe(n);
     return s.m_name == n && s.m_gen == t->m_gen ? s.m_val : 0;
@@ -159,12 +149,12 @@ extern "C" LEAN_EXPORT uint8_t lean_meta_fact_get(uint8_t k, b_lean_obj_arg a, b
 /* factSet (kind : UInt8) (a : @& α) (b : @& β) (n : @& Name) (val : UInt8) : BaseIO Unit */
 extern "C" LEAN_EXPORT lean_obj_res lean_meta_fact_set(uint8_t k, b_lean_obj_arg a, b_lean_obj_arg b,
         b_lean_obj_arg n, uint8_t val) {
-    if (lean_is_scalar(n) || !lean_is_persistent(n))
+    if (lean_is_scalar(n) || !lean_is_persistent(n) || has_freeable_regions())
         return lean_box(0);
     if (!g_facts[k])
         g_facts[k].reset(new fact_table());
     fact_table & t = *g_facts[k];
-    if (t.m_a != a || t.m_b != b || t.m_epoch != g_epoch.load(std::memory_order_relaxed))
+    if (t.m_a != a || t.m_b != b)
         t.restart(a, b);
     t.probe(n) = { n, t.m_gen, val };
     return lean_box(0);
@@ -192,9 +182,8 @@ extern "C" lean_obj_res __wrap_lean_expr_instantiate_level_params(
         h = (h ^ static_cast<uint32_t>(d)) * 0x9E3779B97F4A7C15ull;
     }
     instance_table & t = g_instances;
-    size_t epoch = g_epoch.load(std::memory_order_relaxed);
-    if (LEAN_UNLIKELY(!t.m_slots || t.m_epoch != epoch))
-        t.reset(epoch);
+    if (LEAN_UNLIKELY(!t.m_slots))
+        t.allocate();
     instance_slot & s = t.m_slots[(h * 0x9E3779B97F4A7C15ull) >> (64 - log_num_slots)];
     if (s.m_e == e && s.m_ps == ps && levels_eq(s.m_us, us)) {
         lean_inc(s.m_r);
@@ -204,6 +193,8 @@ extern "C" lean_obj_res __wrap_lean_expr_instantiate_level_params(
     uint64_t heartbeats = get_num_heartbeats();
     lean_object * r = __real_lean_expr_instantiate_level_params(e, ps, us);
     set_heartbeats(heartbeats);
+    if (LEAN_UNLIKELY(has_freeable_regions()))
+        return r;
     lean_inc(us);
     lean_inc(r);
     instance_slot old = s;

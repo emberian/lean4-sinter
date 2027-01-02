@@ -471,6 +471,7 @@ static lean_object * claim_prefix(lean_object *) {
 }
 
 extern "C" lean_object * lean_sinter_preload_imports(lean_object *, lean_object *);
+extern "C" lean_object * lean_compacted_regions_pin(lean_object *);
 
 bool single_threaded() {
     DIR * dir = opendir("/proc/self/task");
@@ -683,14 +684,17 @@ bool recv_channel(int channel, channel_msg & out, int & fd_out) {
     msg.msg_control = data;
     msg.msg_controllen = sizeof(data);
     ssize_t n = recvmsg(channel, &msg, MSG_CMSG_CLOEXEC);
-    if (n != static_cast<ssize_t>(sizeof(out)) || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)))
-        return false;
+    if (n < 0) return false;
     auto c = CMSG_FIRSTHDR(&msg);
     if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
         c->cmsg_len == CMSG_LEN(sizeof(int))) {
         memcpy(&fd_out, CMSG_DATA(c), sizeof(int));
     }
-    return true;
+    if (n == static_cast<ssize_t>(sizeof(out)) && !(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)))
+        return true;
+    if (fd_out >= 0) close(fd_out);
+    fd_out = -1;
+    return false;
 }
 
 using timer = std::chrono::steady_clock;
@@ -729,6 +733,14 @@ void preload_regions(char const * imports, bool trace) {
     lean_dec(r);
     preloading = false;
     preloaded_count = regions->size();
+    // Parts that a job does not claim stay mapped as well.
+    object_ref pinned(lean_mk_empty_array());
+    for (auto const & [_, part] : *regions) {
+        auto region = lean_ctor_get(lean_ctor_get(part.result, 0), 1);
+        lean_inc(region);
+        pinned = object_ref(lean_array_push(pinned.steal(), region));
+    }
+    lean_dec(lean_compacted_regions_pin(pinned.raw()));
     if (trace) std::cerr << "sinter-zygote: mapped " << regions->size() << " parts\n";
 }
 
