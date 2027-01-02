@@ -30,8 +30,10 @@ functions, which have a (relatively) homogeneous ABI that we can use without run
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <utility>
 #if defined(__linux__) && defined(__x86_64__)
 #include <limits.h>
@@ -60,6 +62,7 @@ functions, which have a (relatively) homogeneous ABI that we can use without run
 #include "library/constants.h"
 #include "library/time_task.h"
 #include "library/ir_types.h"
+#include "library/ir_tier0.h"
 #include "library/init_attribute.h"
 #include "util/nat.h"
 #include "util/option_declarations.h"
@@ -624,6 +627,12 @@ struct sinter_meta_cache {
         std::atomic<unsigned> m_state{0};
         void * m_addr = nullptr;
         void * m_raw = nullptr;
+#ifdef LEAN_IR_TIER0
+        // Baseline code, independent of the optimizing provider's state.
+        enum : uint8_t { t0_new, t0_seen, t0_busy, t0_ready, t0_none };
+        std::atomic<uint8_t> m_tier0{t0_new};
+        void * m_tier0_code = nullptr;
+#endif
 
         entry(decl const & d, bool shared) : m_key(d.raw()), m_shared(shared), m_scalar(false) {
             if (!shared) {
@@ -749,8 +758,29 @@ static thread_local sinter_thread_cache g_sinter_thread;
 // Lean.Environment.imports returns the direct imports of this elaboration.
 extern "C" obj_res l_Lean_Environment_imports___boxed(obj_arg env);
 
+struct sinter_env_config {
+    bool m_disabled;
+    bool m_override;
+    char const * m_trace;
+    bool m_tier0;
+
+    static sinter_env_config const & get() {
+        static sinter_env_config cfg = [] {
+            auto disabled = std::getenv("LEAN_SINTER_DISABLE");
+            auto tier0 = std::getenv("LEAN_IR_TIER0");
+            return sinter_env_config{
+                disabled && std::strcmp(disabled, "1") == 0,
+                std::getenv("LEAN_SINTER_META_LIB") != nullptr,
+                std::getenv("SINTER_META_TRACE"),
+                !tier0 || std::strcmp(tier0, "off") != 0
+            };
+        }();
+        return cfg;
+    }
+};
+
 static bool sinter_entry(elab_environment const & env, name const & fn) {
-    if (std::getenv("LEAN_SINTER_META_LIB")) return true;
+    if (sinter_env_config::get().m_override) return true;
     name mod(lean_get_imported_decl_module(env.to_obj_arg(), fn.to_obj_arg()));
     if (mod.is_anonymous()) return true;
     array_ref<object_ref> imports(l_Lean_Environment_imports___boxed(env.to_obj_arg()));
@@ -777,12 +807,54 @@ static bool sinter_background(name const & fn) {
 struct sinter_dispatch {
     using cache = sinter_meta_cache;
     using entry = cache::entry;
-    unsigned m_threshold;
+    elab_environment const & m_env;
+    name m_entry_fn;
+    unsigned m_threshold = 0; // lazily resolved on first persistent lookup
     unsigned m_work = 0;
-    bool m_override = std::getenv("LEAN_SINTER_META_LIB") != nullptr;
-    bool m_automatic = !m_override &&
-        !g_sinter_meta.load(std::memory_order_acquire) && !g_sinter_meta_v1.load(std::memory_order_acquire);
-    std::unordered_map<entry *, unsigned> m_warmup;
+    bool m_override;
+    bool m_automatic;
+    char const * m_trace;
+    // Inline tiny warmup table avoids heap unordered_map allocation on every
+    // tactic entry; only used while m_automatic && direct before first launch.
+    static constexpr size_t inline_warmup_cap = 16;
+    struct warmup_slot { entry * m_key = nullptr; unsigned m_count = 0; };
+    warmup_slot m_warmup_inline[inline_warmup_cap]{};
+    std::unique_ptr<std::unordered_map<entry *, unsigned>> m_warmup_overflow;
+    std::shared_ptr<cache> m_shared;
+    std::unique_ptr<cache> m_local;
+    std::unique_ptr<std::unordered_map<entry *, size_t>> m_hits;
+
+    unsigned resolve_threshold() {
+        if (!m_threshold)
+            m_threshold = sinter_entry(m_env, m_entry_fn) ? cache::direct : cache::transitive;
+        return m_threshold;
+    }
+
+    unsigned bump_warmup(entry * e) {
+        for (auto & s : m_warmup_inline) {
+            if (s.m_key == e) return ++s.m_count;
+            if (!s.m_key) { s.m_key = e; return s.m_count = 1; }
+        }
+        if (!m_warmup_overflow) m_warmup_overflow = std::make_unique<std::unordered_map<entry *, unsigned>>();
+        return ++(*m_warmup_overflow)[e];
+    }
+
+    unsigned get_warmup(entry * e) const {
+        for (auto const & s : m_warmup_inline) {
+            if (s.m_key == e) return s.m_count;
+            if (!s.m_key) return 0;
+        }
+        if (m_warmup_overflow) {
+            auto it = m_warmup_overflow->find(e);
+            if (it != m_warmup_overflow->end()) return it->second;
+        }
+        return 0;
+    }
+
+    void record_hit(entry & e, size_t delta) {
+        if (!m_hits) m_hits = std::make_unique<std::unordered_map<entry *, size_t>>();
+        (*m_hits)[&e] += delta;
+    }
 
     // Short callbacks can make helper functions hot across many unrelated
     // commands. Launch for tight scalar workers, a hot direct call within
@@ -794,26 +866,29 @@ struct sinter_dispatch {
             m_automatic = false;
             return true;
         }
-        if (m_threshold == cache::direct && m_warmup[&e] >= cache::direct) return true;
+        if (resolve_threshold() == cache::direct && get_warmup(&e) >= cache::direct) return true;
         return e.m_scalar;
     }
-    std::shared_ptr<cache> m_shared;
-    std::unique_ptr<cache> m_local;
-    char const * m_trace = std::getenv("SINTER_META_TRACE");
-    std::unordered_map<entry *, size_t> m_hits;
 
-    explicit sinter_dispatch(bool direct) : m_threshold(direct ? cache::direct : cache::transitive) {}
+    sinter_dispatch(elab_environment const & env, name const & fn, sinter_env_config const & cfg)
+        : m_env(env), m_entry_fn(fn), m_override(cfg.m_override),
+          m_automatic(!cfg.m_override &&
+                      !g_sinter_meta.load(std::memory_order_acquire) &&
+                      !g_sinter_meta_v1.load(std::memory_order_acquire)),
+          m_trace(cfg.m_trace) {}
 
     ~sinter_dispatch() {
         // Amortize the shared work counter across short-lived interpreters.
-        if (m_automatic && m_work) m_shared->m_work.fetch_add(m_work, std::memory_order_relaxed);
-        for (auto const & [e, hits] : m_hits) {
-            sstream msg;
-            msg << "[sinter-meta] " << decl_fun_id(e->ir())
-                << (hits ? " native" : " fallback") << " hits=" << hits;
-            if (hits && e->m_raw && std::strcmp(m_trace, "abi") == 0)
-                msg << " raw arity=" << decl_params(e->ir()).size();
-            fprintf(stderr, "%s\n", msg.str().c_str());
+        if (m_automatic && m_work && m_shared) m_shared->m_work.fetch_add(m_work, std::memory_order_relaxed);
+        if (m_hits) {
+            for (auto const & [e, hits] : *m_hits) {
+                sstream msg;
+                msg << "[sinter-meta] " << decl_fun_id(e->ir())
+                    << (hits ? " native" : " fallback") << " hits=" << hits;
+                if (hits && e->m_raw && std::strcmp(m_trace, "abi") == 0)
+                    msg << " raw arity=" << decl_params(e->ir()).size();
+                fprintf(stderr, "%s\n", msg.str().c_str());
+            }
         }
     }
 
@@ -828,7 +903,8 @@ struct sinter_dispatch {
         // shared work counter on short imports. Hot callers link them too.
         if (arity > 16 || (!arity && m_automatic)) return nullptr;
         if (!lean_is_persistent(d.raw())) return local(d);
-        if (!m_shared) m_shared = g_sinter_thread.acquire();
+        if (!m_shared || m_shared->m_retired.load(std::memory_order_acquire))
+            m_shared = g_sinter_thread.acquire();
         return g_sinter_thread.lookup(*m_shared, d);
     }
 
@@ -836,16 +912,25 @@ struct sinter_dispatch {
     // Publishing ready releases both immutable addresses to hot callers.
     void * tick(entry * & jit, entry * caller, unsigned threshold) {
         auto & e = *jit;
+        auto state = e.m_state.load(std::memory_order_acquire);
+        // Zero-cost fast path once a slot is decided (compiled or declined).
+        if (LEAN_LIKELY(state == cache::ready)) {
+            if (LEAN_UNLIKELY(m_trace != nullptr)) record_hit(e, 1);
+            return e.m_addr;
+        }
+        if (LEAN_LIKELY(state == cache::declined)) {
+            if (LEAN_UNLIKELY(m_trace != nullptr)) record_hit(e, 0);
+            return nullptr;
+        }
         if (m_automatic && e.m_shared) {
             ++m_work;
-            if (m_threshold == cache::direct) ++m_warmup[&e];
+            if (resolve_threshold() == cache::direct) bump_warmup(&e);
         }
         // Large tactic libraries can touch hundreds of helpers a few times
         // each. Wait for sustained use before compiling their object code,
         // even if another worker has already started the provider.
         if (e.m_shared && !m_override && !e.m_scalar && m_shared->m_broad.load(std::memory_order_relaxed))
             threshold = e.m_broad_threshold;
-        auto state = e.m_state.load(std::memory_order_acquire);
         while (state < cache::compiling || state == cache::retry) {
             auto next = state + 1 >= threshold ? cache::compiling : state + 1;
             if (next == cache::compiling && !can_start(e)) return nullptr;
@@ -872,13 +957,16 @@ struct sinter_dispatch {
             return jit ? tick(jit, caller, 1) : nullptr;
         }
         if (m_trace && (state == cache::ready || state == cache::declined))
-            m_hits[&e] += state == cache::ready;
+            record_hit(e, state == cache::ready);
         return state == cache::ready ? e.m_addr : nullptr;
     }
 };
 
+class tier0_compiler;
+
 class interpreter {
-    std::unique_ptr<sinter_dispatch> m_sinter;
+    friend class tier0_compiler;
+    std::optional<sinter_dispatch> m_sinter;
     // stack of IR variable slots
     std::vector<value> m_arg_stack;
     // stack of join points
@@ -910,7 +998,7 @@ class interpreter {
         native_symbol_cache_entry m_native;
         // This interpreter keeps the owning cache alive. Never publish
         // the entry in the process-wide native symbol cache.
-        mutable sinter_meta_cache::entry * m_ready = nullptr;
+        mutable sinter_meta_cache::entry * m_jit = nullptr;
     };
     // caches symbol lookup successes _and_ failures
     name_hash_map<symbol_cache_entry> m_symbol_cache;
@@ -1012,6 +1100,17 @@ private:
         return cls;
     }
 
+    /** \brief Partial application of a top-level function to owned arguments. */
+    object * mk_pap(name const & fn, unsigned n, object ** args) {
+        const symbol_cache_entry& sym = lookup_symbol(fn);
+        // point closure at interpreter stub
+        if (!sym.m_native.m_addr) return mk_stub_closure(sym.m_decl, n, args);
+        // point closure directly at native symbol
+        object * cls = alloc_closure(sym.m_native.m_addr, decl_params(sym.m_decl).size(), n);
+        for (unsigned i = 0; i < n; i++) closure_set(cls, i, args[i]);
+        return cls;
+    }
+
     value eval_other_expr(expr const & e, type t) {
         switch (expr_tag(e)) {
             case expr_kind::Ctor:
@@ -1074,22 +1173,11 @@ private:
                 throw exception("invalid instruction");
             }
             case expr_kind::PAp: { // unsatured (partial) application of top-level function
-                const symbol_cache_entry& sym = lookup_symbol(expr_pap_fun(e));
-                if (sym.m_native.m_addr) {
-                    // point closure directly at native symbol
-                    object * cls = alloc_closure(sym.m_native.m_addr, decl_params(sym.m_decl).size(), expr_pap_args(e).size());
-                    for (unsigned i = 0; i < expr_pap_args(e).size(); i++) {
-                        closure_set(cls, i, eval_arg(expr_pap_args(e)[i]).m_obj);
-                    }
-                    return cls;
-                } else {
-                    // point closure at interpreter stub
-                    object ** args = static_cast<object **>(LEAN_ALLOCA(expr_pap_args(e).size() * sizeof(object *))); // NOLINT
-                    for (size_t i = 0; i < expr_pap_args(e).size(); i++) {
-                        args[i] = eval_arg(expr_pap_args(e)[i]).m_obj;
-                    }
-                    return mk_stub_closure(sym.m_decl, expr_pap_args(e).size(), args);
+                object ** args = static_cast<object **>(LEAN_ALLOCA(expr_pap_args(e).size() * sizeof(object *))); // NOLINT
+                for (size_t i = 0; i < expr_pap_args(e).size(); i++) {
+                    args[i] = eval_arg(expr_pap_args(e)[i]).m_obj;
                 }
+                return mk_pap(expr_pap_fun(e), expr_pap_args(e).size(), args);
             }
             case expr_kind::Ap: { // (saturated or unsatured) application of closure; mostly handled by runtime
                 object ** args = static_cast<object **>(LEAN_ALLOCA(expr_ap_args(e).size() * sizeof(object *))); // NOLINT
@@ -1166,7 +1254,7 @@ private:
     void * tick_sinter(sinter_meta_cache::entry * & e) {
         size_t n = m_call_stack.size();
         auto * target = m_sinter->tick(e, n > 1 ? m_call_stack[n-2].m_jit : nullptr,
-                                       e->m_shared ? m_sinter->m_threshold : sinter_meta_cache::direct);
+                                       e->m_shared ? m_sinter->resolve_threshold() : sinter_meta_cache::direct);
         get_frame().m_jit = e;
         return target;
     }
@@ -1235,6 +1323,9 @@ private:
                             if (void * target = tick_sinter(jit))
                                 return invoke_sinter(*jit, target);
                         }
+                        // The parameters are all that is live here, as on entry.
+                        if (jit)
+                            if (void * code = tier0(*jit)) return run_tier0(code);
                         break;
                     }
                     // Keep frequent field projections and direct calls in
@@ -1373,26 +1464,57 @@ private:
         }
     }
 
+    /** \brief The baseline code of a declaration, compiled on its second call. The first run has
+        then resolved the symbols of the calls it took. */
+    void * tier0(sinter_meta_cache::entry & e);
+
+    value run_tier0(void * code);
+
     /** \brief Call the body of `d`, assuming that its arguments have already been pushed */
     value eval_decl_body(decl const & d, symbol_cache_entry const * sym = nullptr) {
-        // A successful tick acquired both immutable entry points. Repeated
-        // direct calls can skip lookup and the publication state machine.
-        if (auto * hot = sym ? sym->m_ready : nullptr) {
-            if (!hot->m_shared || !m_sinter->m_shared->m_retired.load(std::memory_order_acquire)) {
-                get_frame().m_jit = hot;
-                check_system();
-                return invoke_sinter(*hot, hot->m_addr);
+        // Cached JIT slot skips lookup and the publication state machine on
+        // repeated calls for both compiled (ready) and declined declarations.
+        sinter_meta_cache::entry * jit = nullptr;
+        if (m_sinter) {
+            if (auto * cached = sym ? sym->m_jit : nullptr) {
+                if (!cached->m_shared || (m_sinter->m_shared && !m_sinter->m_shared->m_retired.load(std::memory_order_acquire))) {
+                    auto st = cached->m_state.load(std::memory_order_acquire);
+                    if (LEAN_LIKELY(!m_sinter->m_trace)) {
+                        if (st == sinter_meta_cache::ready) {
+                            get_frame().m_jit = cached;
+                            check_system();
+                            return invoke_sinter(*cached, cached->m_addr);
+                        }
+                        if (st == sinter_meta_cache::declined) {
+                            get_frame().m_jit = cached;
+                            if (void * code = tier0(*cached)) return run_tier0(code);
+                            fn_body const & b = decl_fun_body(d);
+                            m_arg_stack.resize(get_frame().m_arg_bp + decl_max_var(d).get_small_value());
+                            m_jp_stack.resize(get_frame().m_jp_bp + decl_max_jp(d).get_small_value());
+                            return eval_body(b, cached);
+                        }
+                    }
+                    jit = cached;
+                } else if (sym) {
+                    sym->m_jit = nullptr;
+                }
             }
         }
         fn_body const & b = decl_fun_body(d);
-        auto * jit = m_sinter ? m_sinter->lookup(d) : nullptr;
+        if (!jit && m_sinter) {
+            jit = m_sinter->lookup(d);
+            if (sym && jit) sym->m_jit = jit;
+        }
         if (jit) {
             get_frame().m_jit = jit;
             if (void * target = tick_sinter(jit)) {
-                if (sym && jit->m_raw && !m_sinter->m_trace) sym->m_ready = jit;
+                if (sym) sym->m_jit = jit;
                 check_system();
                 return invoke_sinter(*jit, target);
             }
+            if (sym) sym->m_jit = jit;
+            if (jit)
+                if (void * code = tier0(*jit)) return run_tier0(code);
         }
         m_arg_stack.resize(get_frame().m_arg_bp + decl_max_var(d).get_small_value());
         m_jp_stack.resize(get_frame().m_jp_bp + decl_max_jp(d).get_small_value());
@@ -1563,9 +1685,10 @@ private:
 
     /* Evaluates primitive `k` as its native implementation does, respecting the IR borrow flags of
        its parameters: see `Array.uget [◾, &obj, usize, ◾] tobj` etc. */
-    value eval_prim(prim_kind k, array_ref<arg> const & args) {
-        auto n = [&](size_t i) { return eval_arg(args[i]).m_num; };
-        auto o = [&](size_t i) { return eval_arg(args[i]).m_obj; };
+    template<typename A>
+    static value eval_prim(prim_kind k, A const & arg) {
+        auto n = [&](size_t i) { return arg(i).m_num; };
+        auto o = [&](size_t i) { return arg(i).m_obj; };
         switch (k) {
         // All object operands here are borrowed. The runtime handles heap
         // magnitudes and promotion, and returns an owned arithmetic result.
@@ -1602,7 +1725,7 @@ private:
         case prim_kind::usize_dec_eq: return lean_usize_dec_eq(n(0), n(1));
         case prim_kind::usize_dec_lt: return lean_usize_dec_lt(n(0), n(1));
         case prim_kind::usize_dec_le: return lean_usize_dec_le(n(0), n(1));
-        case prim_kind::usize_of_nat: return lean_usize_of_nat(eval_arg(args[0]).m_obj);
+        case prim_kind::usize_of_nat: return lean_usize_of_nat(o(0));
         case prim_kind::usize_to_nat: return lean_usize_to_nat(n(0));
         case prim_kind::usize_to_uint64: return lean_usize_to_uint64(n(0));
         case prim_kind::uint64_add: return lean_uint64_add(n(0), n(1));
@@ -1619,40 +1742,46 @@ private:
         case prim_kind::uint64_dec_lt: return lean_uint64_dec_lt(n(0), n(1));
         case prim_kind::uint64_dec_le: return lean_uint64_dec_le(n(0), n(1));
         case prim_kind::uint64_to_usize: return lean_uint64_to_usize(n(0));
-        case prim_kind::array_uget: return lean_array_uget(eval_arg(args[1]).m_obj, n(2));
+        case prim_kind::array_uget: return lean_array_uget(o(1), n(2));
         case prim_kind::array_uget_borrowed:
-            return const_cast<object *>(lean_array_uget_borrowed(eval_arg(args[1]).m_obj, n(2)));
-        case prim_kind::array_uset: return lean_array_uset(eval_arg(args[1]).m_obj, n(2), eval_arg(args[3]).m_obj);
-        case prim_kind::array_usize: return lean_array_size(eval_arg(args[1]).m_obj);
+            return const_cast<object *>(lean_array_uget_borrowed(o(1), n(2)));
+        case prim_kind::array_uset: return lean_array_uset(o(1), n(2), o(3));
+        case prim_kind::array_usize: return lean_array_size(o(1));
         case prim_kind::none: break;
         }
         lean_unreachable();
     }
 
     value call(name const & fn, array_ref<arg> const & args) {
+        return call_core(fn, args.size(), [&](size_t i) { return eval_arg(args[i]); });
+    }
+
+    /** \brief Call `fn`. `arg` reads an argument, possibly from the current frame. */
+    template<typename A>
+    value call_core(name const & fn, size_t nargs, A const & arg) {
         size_t old_size = m_arg_stack.size();
         value r;
         const symbol_cache_entry& e = lookup_symbol(fn);
         if (e.m_native.m_prim != prim_kind::none)
-            return eval_prim(e.m_native.m_prim, args);
+            return eval_prim(e.m_native.m_prim, arg);
         type t = decl_type(e.m_decl);
         if (e.m_native.m_addr) {
             // Common constructor overrides such as Expr.app consume two
             // object words. Keep the ordinary frame for reentry and traces.
-            if (args.size() == 2 && !e.m_native.m_boxed && !type_is_scalar(t) &&
+            if (nargs == 2 && !e.m_native.m_boxed && !type_is_scalar(t) &&
                 !type_is_scalar(param_type(decl_params(e.m_decl)[0])) &&
                 !type_is_scalar(param_type(decl_params(e.m_decl)[1]))) {
-                object * a = eval_arg(args[0]).m_obj;
-                object * b = eval_arg(args[1]).m_obj;
+                object * a = arg(0).m_obj;
+                object * b = arg(1).m_obj;
                 push_frame(e.m_decl, old_size);
                 r = reinterpret_cast<object *(*)(object *, object *)>(e.m_native.m_addr)(a, b);
                 pop_frame(r, t);
                 return r;
             }
-            object ** args2 = static_cast<object **>(LEAN_ALLOCA(args.size() * sizeof(object *))); // NOLINT
-            for (size_t i = 0; i < args.size(); i++) {
+            object ** args2 = static_cast<object **>(LEAN_ALLOCA(nargs * sizeof(object *))); // NOLINT
+            for (size_t i = 0; i < nargs; i++) {
                 type t = param_type(decl_params(e.m_decl)[i]);
-                args2[i] = box_t(eval_arg(args[i]), t);
+                args2[i] = box_t(arg(i), t);
                 if (e.m_native.m_boxed && param_borrow(decl_params(e.m_decl)[i])) {
                     // NOTE: If we chose the boxed version where the IR chose the unboxed one, we need to manually increment
                     // originally borrowed parameters because the wrapper will decrement these after the call.
@@ -1666,7 +1795,7 @@ private:
             }
             push_frame(e.m_decl, old_size);
             lean_assert(!type_is_scalar(t) || e.m_native.m_boxed);
-            object * o = curry(e.m_native.m_addr, args.size(), args2);
+            object * o = curry(e.m_native.m_addr, nargs, args2);
             if (type_is_scalar(t)) {
                 // NOTE: this unboxing does not exist in the IR, so we should manually consume `o`
                 r = unbox_t(o, t);
@@ -1683,7 +1812,9 @@ private:
                                           << "For declarations from `Init`, `Std`, or `Lean`, you need to set `supportInterpreter := true` "
                                           << "in the relevant `lean_exe` statement in your `lakefile.lean`.");
             }
-            push_args(args);
+            // Reserve the window before reading. No reference into the stack spans its growth.
+            m_arg_stack.resize(old_size + nargs);
+            for (size_t i = 0; i < nargs; ++i) m_arg_stack[old_size + i] = arg(i);
             push_frame(e.m_decl, old_size);
             r = eval_decl_body(e.m_decl, &e);
         }
@@ -1757,10 +1888,9 @@ private:
 public:
     explicit interpreter(elab_environment const & env, options const & opts, name const & fn) : m_env(env), m_opts(opts) {
         m_prefer_native = opts.get_bool(*g_interpreter_prefer_native, LEAN_DEFAULT_INTERPRETER_PREFER_NATIVE);
-        auto disabled = std::getenv("LEAN_SINTER_DISABLE");
-        if (m_prefer_native && !(disabled && std::strcmp(disabled, "1") == 0) &&
-            (std::getenv("LEAN_SINTER_META_LIB") || !sinter_background(fn)))
-            m_sinter = std::make_unique<sinter_dispatch>(sinter_entry(env, fn));
+        auto const & cfg = sinter_env_config::get();
+        if (m_prefer_native && !cfg.m_disabled && (cfg.m_override || !sinter_background(fn)))
+            m_sinter.emplace(env, fn, cfg);
     }
 
     static object * sinter_signature(obj_arg fn) {
@@ -1869,6 +1999,624 @@ public:
     }
 };
 
+#ifdef LEAN_IR_TIER0
+/* Baseline tier. One pass over the IR body copies a stencil for every instruction and patches
+   in slots, constants and targets (see `Sinter/Jit/DeegenStencils.lean`). There is no register
+   allocation: every variable has a slot in the machine frame and moves through `rax`.
+
+   Code belongs to a persistent declaration and is shared between environments, so it may only
+   contain addresses that do not depend on one. A call is bound directly to a primitive or a
+   native symbol, which are resolved per process. Every other call names its function, and
+   the running interpreter looks it up exactly as `call` and `load` would. */
+class tier0_compiler {
+    using stencil = tier0::stencil;
+    using label = tier0::assembler::label;
+    interpreter & m_interp;
+    decl const & m_decl;
+    tier0::assembler m_asm;
+    size_t m_vars;      // IR variables, one slot each
+    size_t m_frame;     // bytes below the saved registers
+    label m_loop = 0;   // behind the prologue, target of self tail calls
+    struct join { size_t id; label target; fn_body const * body; };
+    std::vector<join> m_joins;
+    struct slow_path { label entry, done; size_t count; bool inc; };
+    std::vector<slow_path> m_slow;
+
+    static constexpr size_t max_vars = 512, max_args = 16, max_depth = 512;
+    static constexpr unsigned header = 8; // of a Lean object
+
+    [[noreturn]] static void decline() { throw tier0::unsupported{}; }
+
+    // ---- host entries -------------------------------------------------------------------
+
+    static uint64 bits(value v) { return std::bit_cast<uint64>(v); }
+    static uint64 bits(object * o) { return reinterpret_cast<uint64>(o); }
+
+    static uint64 h_call(interpreter * in, object * fn, value const * args, size_t n) {
+        return bits(in->call_core(TO_REF(name, fn), n, [&](size_t i) { return args[i]; }));
+    }
+    static uint64 h_load(interpreter * in, object * fn, type t) { return bits(in->load(TO_REF(name, fn), t)); }
+    static object * h_pap(interpreter * in, object * fn, object ** args, size_t n) {
+        return in->mk_pap(TO_REF(name, fn), n, args);
+    }
+    static object * h_apply(object * f, size_t n, object ** args) { return apply_n(f, n, args); }
+    static object * h_alloc(size_t tag, size_t size, size_t ssize) { return alloc_cnstr(tag, size, ssize); }
+    static object * h_reset(object * o, size_t n) {
+        if (!is_exclusive(o)) { dec_ref(o); return box(0); }
+        for (size_t i = 0; i < n; ++i) cnstr_release(o, i);
+        return o;
+    }
+    static object * h_box(uint64 v, type t) { return box_t(value(v), t); }
+    static uint64 h_unbox(object * o, type t) { return bits(unbox_t(o, t)); }
+    static uint64 h_unbox_owned(object * o, type t) { uint64 r = h_unbox(o, t); dec(o); return r; }
+    static void h_inc(object * o, size_t n) { inc(o, n); }
+    static void h_dec_cold(object * o) { lean_dec_ref_cold(o); }
+    static void h_delete(object * o) { lean_del_object(o); }
+    static void h_incomplete() { throw exception("incomplete case"); }
+    static void h_unreachable() { throw exception("unreachable code"); }
+    /* Once per iteration of a self tail call. The slots grow downwards from `args`. Returns
+       whether the optimizing tier has taken over and left the result of the loop in `out`. */
+    static uint64 h_backedge(interpreter * in, value const * args, value * out) {
+        in->check_system();
+        auto * jit = in->get_frame().m_jit;
+        if (!jit || !jit->pending()) return false;
+        void * target = in->tick_sinter(jit);
+        if (!target) return false;
+        size_t n = decl_params(jit->ir()).size();
+        for (size_t i = 0; i < n; ++i) in->m_arg_stack[in->get_frame().m_arg_bp + i] = args[-static_cast<ptrdiff_t>(i)];
+        *out = in->invoke_sinter(*jit, target);
+        return true;
+    }
+
+    enum host : unsigned {
+        call, load, pap, apply, alloc, reset, box_any, unbox_any, unbox_owned, inc_cold, dec_cold,
+        del, incomplete, unreachable, backedge
+    };
+public:
+    static void const * const * entries() {
+        static void const * const table[] = {
+            (void *)h_call, (void *)h_load, (void *)h_pap, (void *)h_apply, (void *)h_alloc,
+            (void *)h_reset, (void *)h_box, (void *)h_unbox, (void *)h_unbox_owned, (void *)h_inc,
+            (void *)h_dec_cold, (void *)h_delete, (void *)h_incomplete, (void *)h_unreachable,
+            (void *)h_backedge
+        };
+        static_assert(std::size(table) == backedge + 1);
+        return table;
+    }
+private:
+    // The implementation of a primitive, taking its IR arguments in registers.
+    template<size_t K>
+    static uint64 prim(uint64 a, uint64 b, uint64 c, uint64 d) {
+        uint64 v[] = {a, b, c, d};
+        return bits(interpreter::eval_prim(static_cast<prim_kind>(K), [&](size_t i) { return value(v[i]); }));
+    }
+    template<size_t... K>
+    static void * prim_entry(prim_kind k, std::index_sequence<K...>) {
+        static void * const table[] = { nullptr, (void *)prim<K + 1>... };
+        return table[static_cast<size_t>(k)];
+    }
+    static void * prim_entry(prim_kind k) {
+        return prim_entry(k, std::make_index_sequence<static_cast<size_t>(prim_kind::int_mul)>{});
+    }
+
+    // ---- operands -----------------------------------------------------------------------
+
+    static constexpr stencil load_reg[] = {
+        tier0::st::load_rdi, tier0::st::load_rsi, tier0::st::load_rdx,
+        tier0::st::load_rcx, tier0::st::load_r8, tier0::st::load_r9 };
+    static constexpr stencil imm_reg[] = {
+        tier0::st::imm_rdi, tier0::st::imm_rsi, tier0::st::imm_rdx,
+        tier0::st::imm_rcx, tier0::st::imm_r8, tier0::st::imm_r9 };
+    enum : unsigned { rdi, rsi, rdx, rcx, r8, r9 };
+
+    static uint64 slot(size_t i) { return static_cast<uint64>(-static_cast<int64_t>(24 + 8 * i)); }
+    size_t var(var_id const & v) {
+        size_t i = v.is_small() ? v.get_small_value() : 0;
+        if (!i || i > m_vars) decline();
+        return i - 1;
+    }
+    // Outgoing vectors ascend in memory, so element 0 takes the last slot.
+    size_t out(size_t i) const { return m_vars + max_args - 1 - i; }
+    static size_t small(nat const & n, size_t limit = 1 << 16) {
+        if (!n.is_small() || n.get_small_value() >= limit) decline();
+        return n.get_small_value();
+    }
+    // The code refers to it without owning it.
+    static uint64 pinned(object * o) {
+        if (!lean_is_scalar(o) && !lean_is_persistent(o)) decline();
+        return bits(o);
+    }
+
+    void load_rax(size_t i) { m_asm.put(tier0::st::load_rax, slot(i)); }
+    void store_rax(size_t i) { m_asm.put(tier0::st::store_rax, slot(i)); }
+    void load_arg(arg const & a) {
+        if (arg_is_irrelevant(a)) m_asm.put(tier0::st::imm_rax, bits(box(0)));
+        else load_rax(var(arg_var_id(a)));
+    }
+    void load_arg(unsigned reg, arg const & a) {
+        if (arg_is_irrelevant(a)) m_asm.put(imm_reg[reg], bits(box(0)));
+        else m_asm.put(load_reg[reg], slot(var(arg_var_id(a))));
+    }
+    void imm(unsigned reg, uint64 v) { m_asm.put(imm_reg[reg], v); }
+    void host_call(host h) { m_asm.put(tier0::st::call_host, 8 * h); }
+
+    /* Write the arguments to the outgoing vector. */
+    void vector(array_ref<arg> const & args) {
+        if (args.size() > max_args) decline();
+        for (size_t i = 0; i < args.size(); ++i) { load_arg(args[i]); store_rax(out(i)); }
+    }
+    void named_call(host h, object * fn, array_ref<arg> const & args) {
+        vector(args);
+        m_asm.put(tier0::st::interp_rdi);
+        imm(rsi, pinned(fn));
+        m_asm.put(tier0::st::lea_rdx, slot(out(0)));
+        imm(rcx, args.size());
+        host_call(h);
+    }
+
+    // ---- reference counts ---------------------------------------------------------------
+
+    void count(size_t n, bool inc) { // object in rdi
+        if (!n) return;
+        slow_path p{m_asm.fresh(), m_asm.fresh(), n, inc};
+        if (inc) m_asm.branch(tier0::st::inc, p.entry, n);
+        else m_asm.branch(tier0::st::dec, p.entry);
+        m_asm.bind(p.done);
+        m_slow.push_back(p);
+    }
+    void slow_paths() {
+        for (auto const & p : m_slow) {
+            m_asm.bind(p.entry);
+            // `inc` has just tested the count, `dec` has compared it with one.
+            if (!p.inc) m_asm.put(tier0::st::test_eax);
+            m_asm.branch(tier0::st::je, p.done);
+            if (p.inc) imm(rsi, p.count);
+            host_call(p.inc ? inc_cold : dec_cold);
+            m_asm.branch(tier0::st::jmp, p.done);
+        }
+    }
+
+    // ---- expressions, leaving the value in rax ------------------------------------------
+
+    static stencil const & field_load(type t) {
+        switch (t) {
+        case type::UInt8: return tier0::st::field8;
+        case type::UInt16: return tier0::st::field16;
+        case type::UInt32: case type::Float32: return tier0::st::field32;
+        case type::UInt64: case type::Float: return tier0::st::field64;
+        default: decline();
+        }
+    }
+    static stencil const & field_store(type t) {
+        switch (t) {
+        case type::UInt8: return tier0::st::set8;
+        case type::UInt16: return tier0::st::set16;
+        case type::UInt32: case type::Float32: return tier0::st::set32;
+        case type::UInt64: case type::Float: return tier0::st::set64;
+        default: decline();
+        }
+    }
+    static bool immediate(type t) { return t == type::UInt8 || t == type::UInt16 || t == type::UInt32; }
+    static void storable(type t) { if (t == type::Struct || t == type::Union) decline(); }
+
+    void new_ctor(ctor_info const & i) {
+        imm(rdi, small(ctor_info_tag(i), 256));
+        imm(rsi, small(ctor_info_size(i), 256));
+        imm(rdx, small(ctor_info_usize(i), 256) * sizeof(void *) + small(ctor_info_ssize(i), 2048));
+        host_call(alloc);
+    }
+    void fill(array_ref<arg> const & args) {
+        for (size_t i = 0; i < args.size(); ++i) {
+            load_arg(rcx, args[i]);
+            m_asm.put(tier0::st::set64, header + 8 * i);
+        }
+    }
+    static bool no_data(ctor_info const & i) {
+        return !small(ctor_info_size(i)) && !small(ctor_info_usize(i)) && !small(ctor_info_ssize(i));
+    }
+
+    /* Only what the first run or another environment has looked up. Resolving the rest would
+       cost more than running most functions, and they may never be called. */
+    interpreter::symbol_cache_entry const * resolve(name const & fn) {
+        if (m_interp.m_symbol_ptr_cache) {
+            lean_object * k = fn.raw();
+            auto const & c = m_interp.m_symbol_ptr_cache[
+                (reinterpret_cast<size_t>(k) >> 4) & (interpreter::symbol_ptr_cache_size - 1)];
+            if (c.m_key == k) return c.m_val;
+        }
+        {
+            std::shared_lock<std::shared_mutex> lock(*g_native_symbol_cache_mutex);
+            auto it = g_native_symbol_cache->find(fn);
+            if (it == g_native_symbol_cache->end() ||
+                (!it->second.m_addr && it->second.m_prim == prim_kind::none)) return nullptr;
+        }
+        return &m_interp.lookup_symbol(fn);
+    }
+
+    void constant(name const & fn, type t) {
+        auto const * e = resolve(fn);
+        if (e && e->m_native.m_addr) {
+            m_asm.put(tier0::st::imm_rax, reinterpret_cast<uint64>(e->m_native.m_addr));
+            storable(t);
+            m_asm.put(type_is_scalar(t) && t != type::USize ? field_load(t) : tier0::st::field64, 0);
+            return;
+        }
+        m_asm.put(tier0::st::interp_rdi);
+        imm(rsi, pinned(fn.raw()));
+        imm(rdx, static_cast<uint64>(t));
+        host_call(load);
+    }
+
+    void direct_call(interpreter::symbol_cache_entry const & e, array_ref<arg> const & args) {
+        auto const & ps = decl_params(e.m_decl);
+        type result = decl_type(e.m_decl);
+        storable(result);
+        if (ps.size() != args.size()) decline();
+        bool boxed = e.m_native.m_boxed, staged = false;
+        for (auto const & p : ps) {
+            storable(param_type(p));
+            staged |= type_is_scalar(param_type(p)) || (boxed && param_borrow(p));
+        }
+        if (type_is_scalar(result) && !boxed) decline();
+        // Boxing and counting use the argument registers, so do that first.
+        if (staged)
+            for (size_t i = 0; i < args.size(); ++i) {
+                type t = param_type(ps[i]);
+                if (!type_is_scalar(t)) {
+                    load_arg(args[i]);
+                    store_rax(out(i));
+                    // The boxed wrapper consumes what the IR only lends.
+                    if (boxed && param_borrow(ps[i])) { m_asm.put(tier0::st::rax_rdi); count(1, true); }
+                    continue;
+                }
+                if (immediate(t)) { load_arg(args[i]); m_asm.put(tier0::st::box); }
+                else { load_arg(rdi, args[i]); imm(rsi, static_cast<uint64>(t)); host_call(box_any); }
+                store_rax(out(i));
+            }
+        for (size_t i = 6; i < args.size(); ++i) {
+            if (staged) load_rax(out(i)); else load_arg(args[i]);
+            m_asm.put(tier0::st::store_rax, -static_cast<int64_t>(16 + m_frame) + 8 * static_cast<int64_t>(i - 6));
+        }
+        for (size_t i = 0; i < args.size() && i < 6; ++i) {
+            if (staged) m_asm.put(load_reg[i], slot(out(i))); else load_arg(i, args[i]);
+        }
+        m_asm.put(tier0::st::call_abs, reinterpret_cast<uint64>(e.m_native.m_addr));
+        if (!type_is_scalar(result)) return;
+        if (immediate(result)) { m_asm.put(tier0::st::unbox); return; }
+        m_asm.put(tier0::st::rax_rdi);
+        imm(rsi, static_cast<uint64>(result));
+        host_call(unbox_owned);
+    }
+
+    void application(name const & fn, array_ref<arg> const & args) {
+        auto const * e = resolve(fn);
+        if (e && e->m_native.m_prim != prim_kind::none && args.size() <= 4) {
+            for (size_t i = 0; i < args.size(); ++i) load_arg(i, args[i]);
+            m_asm.put(tier0::st::call_abs, reinterpret_cast<uint64>(prim_entry(e->m_native.m_prim)));
+        } else if (e && e->m_native.m_prim == prim_kind::none && e->m_native.m_addr && args.size() <= max_args) {
+            direct_call(*e, args);
+        } else {
+            named_call(call, fn.raw(), args);
+        }
+    }
+
+    void literal(lit_val const & l, type t) {
+        if (lit_val_tag(l) == lit_val_kind::Str) {
+            m_asm.put(tier0::st::imm_rax, pinned(lit_val_str(l).raw()));
+            return;
+        }
+        nat const & n = lit_val_num(l);
+        value v;
+        switch (t) {
+        case type::Float: lean_inc(n.raw()); v = value::from_float(lean_float_of_nat(n.raw())); break;
+        case type::Float32: lean_inc(n.raw()); v = value::from_float32(lean_float32_of_nat(n.raw())); break;
+        case type::UInt8: case type::UInt16: case type::UInt32: case type::USize:
+            v = lean_usize_of_nat(n.raw()); break;
+        case type::UInt64: v = lean_uint64_of_nat(n.raw()); break;
+        case type::Object: case type::Tagged: case type::TObject: v = uint64(pinned(n.raw())); break;
+        default: decline();
+        }
+        m_asm.put(tier0::st::imm_rax, bits(v));
+    }
+
+    void rhs(expr const & e, type t) {
+        switch (expr_tag(e)) {
+        case expr_kind::Ctor: {
+            auto const & i = expr_ctor_info(e);
+            if (no_data(i)) { m_asm.put(tier0::st::imm_rax, bits(box(small(ctor_info_tag(i))))); return; }
+            if (expr_ctor_args(e).size() > small(ctor_info_size(i))) decline();
+            new_ctor(i);
+            fill(expr_ctor_args(e));
+            return;
+        }
+        case expr_kind::Reset:
+            m_asm.put(tier0::st::load_rdi, slot(var(expr_reset_obj(e))));
+            imm(rsi, small(expr_reset_num_objs(e), 256));
+            host_call(reset);
+            return;
+        case expr_kind::Reuse: {
+            auto const & i = expr_reuse_ctor(e);
+            if (no_data(i) || expr_reuse_args(e).size() > small(ctor_info_size(i))) decline();
+            label fresh = m_asm.fresh(), write = m_asm.fresh();
+            load_rax(var(expr_reuse_obj(e)));
+            m_asm.put(tier0::st::test_tagged);
+            m_asm.branch(tier0::st::jne, fresh);
+            if (expr_reuse_update_header(e)) {
+                imm(rcx, small(ctor_info_tag(i), 256));
+                m_asm.put(tier0::st::set8, 7);
+            }
+            m_asm.branch(tier0::st::jmp, write);
+            m_asm.bind(fresh);
+            new_ctor(i);
+            m_asm.bind(write);
+            fill(expr_reuse_args(e));
+            return;
+        }
+        case expr_kind::Proj:
+            load_rax(var(expr_proj_obj(e)));
+            m_asm.put(tier0::st::field64, header + 8 * small(expr_proj_idx(e), 4096));
+            return;
+        case expr_kind::UProj:
+            load_rax(var(expr_uproj_obj(e)));
+            m_asm.put(tier0::st::field64, header + 8 * small(expr_uproj_idx(e), 4096));
+            return;
+        case expr_kind::SProj:
+            load_rax(var(expr_sproj_obj(e)));
+            m_asm.put(field_load(t), header + 8 * small(expr_sproj_idx(e), 4096) + small(expr_sproj_offset(e)));
+            return;
+        case expr_kind::FAp:
+            if (expr_fap_args(e).size()) application(expr_fap_fun(e), expr_fap_args(e));
+            else constant(expr_fap_fun(e), t);
+            return;
+        case expr_kind::PAp:
+            named_call(pap, expr_pap_fun(e).raw(), expr_pap_args(e));
+            return;
+        case expr_kind::Ap:
+            vector(expr_ap_args(e));
+            m_asm.put(tier0::st::load_rdi, slot(var(expr_ap_fun(e))));
+            imm(rsi, expr_ap_args(e).size());
+            m_asm.put(tier0::st::lea_rdx, slot(out(0)));
+            host_call(apply);
+            return;
+        case expr_kind::Box: {
+            type u = expr_box_type(e);
+            storable(u);
+            size_t x = var(expr_box_obj(e));
+            if (!type_is_scalar(u)) { load_rax(x); return; }
+            if (immediate(u)) { load_rax(x); m_asm.put(tier0::st::box); return; }
+            m_asm.put(tier0::st::load_rdi, slot(x));
+            imm(rsi, static_cast<uint64>(u));
+            host_call(box_any);
+            return;
+        }
+        case expr_kind::Unbox: {
+            if (!type_is_scalar(t)) decline();
+            storable(t);
+            size_t x = var(expr_unbox_obj(e));
+            if (immediate(t)) { load_rax(x); m_asm.put(tier0::st::unbox); return; }
+            m_asm.put(tier0::st::load_rdi, slot(x));
+            imm(rsi, static_cast<uint64>(t));
+            host_call(unbox_any);
+            return;
+        }
+        case expr_kind::Lit:
+            literal(expr_lit_val(e), t);
+            return;
+        case expr_kind::IsShared:
+            m_asm.put(tier0::st::load_rdi, slot(var(expr_is_shared_obj(e))));
+            m_asm.put(tier0::st::shared);
+            return;
+        case expr_kind::IsTaggedPtr:
+            decline();
+        }
+        decline();
+    }
+
+    // ---- bodies -------------------------------------------------------------------------
+
+    /* `f ys` in tail position of `f`. As in `eval_body`, read every argument before writing a
+       parameter. */
+    void tail_call(array_ref<arg> const & args) {
+        vector(args);
+        for (size_t i = 0; i < args.size(); ++i) { load_rax(out(i)); store_rax(i); }
+        m_asm.put(tier0::st::interp_rdi);
+        m_asm.put(tier0::st::lea_rsi, slot(0));
+        m_asm.put(tier0::st::lea_rdx, slot(out(0)));
+        host_call(backedge);
+        m_asm.put(tier0::st::test_eax);
+        m_asm.branch(tier0::st::je, m_loop);
+        load_rax(out(0));
+        m_asm.put(tier0::st::leave);
+    }
+
+    void cases(fn_body const & b, unsigned depth) {
+        auto const & alts = fn_body_case_alts(b);
+        load_rax(var(fn_body_case_var(b)));
+        if (!type_is_scalar(fn_body_case_var_type(b))) m_asm.put(tier0::st::tag);
+        std::vector<std::pair<label, fn_body const *>> arms;
+        fn_body const * otherwise = nullptr;
+        for (alt_core const & a : alts) {
+            if (alt_core_tag(a) == alt_core_kind::Default) { otherwise = &alt_core_default_cont(a); break; }
+            m_asm.put(tier0::st::cmp_eax, small(ctor_info_tag(alt_core_ctor_info(a))));
+            arms.emplace_back(m_asm.fresh(), &alt_core_ctor_cont(a));
+            m_asm.branch(tier0::st::je, arms.back().first);
+        }
+        if (otherwise) body(*otherwise, depth + 1);
+        else host_call(incomplete);
+        for (auto const & [l, k] : arms) { m_asm.bind(l); body(*k, depth + 1); }
+    }
+
+    void body(fn_body const & b0, unsigned depth) {
+        if (depth > max_depth) decline();
+        size_t scope = m_joins.size();
+        fn_body const * b = &b0;
+        for (bool done = false; !done;) {
+            switch (fn_body_tag(*b)) {
+            case fn_body_kind::VDecl: {
+                expr const & e = fn_body_vdecl_expr(*b);
+                fn_body const & k = fn_body_vdecl_cont(*b);
+                if (fn_body_tag(k) == fn_body_kind::Ret && expr_tag(e) == expr_kind::FAp &&
+                    !arg_is_irrelevant(fn_body_ret_arg(k)) &&
+                    arg_var_id(fn_body_ret_arg(k)) == fn_body_vdecl_var(*b) &&
+                    expr_fap_fun(e) == decl_fun_id(m_decl) &&
+                    expr_fap_args(e).size() == decl_params(m_decl).size()) {
+                    tail_call(expr_fap_args(e));
+                    done = true;
+                    break;
+                }
+                rhs(e, fn_body_vdecl_type(*b));
+                store_rax(var(fn_body_vdecl_var(*b)));
+                b = &k;
+                break;
+            }
+            case fn_body_kind::JDecl:
+                m_joins.push_back({small(fn_body_jdecl_id(*b)), m_asm.fresh(), b});
+                b = &fn_body_jdecl_cont(*b);
+                break;
+            case fn_body_kind::Set:
+                load_rax(var(fn_body_set_var(*b)));
+                load_arg(rcx, fn_body_set_arg(*b));
+                m_asm.put(tier0::st::set64, header + 8 * small(fn_body_set_idx(*b), 4096));
+                b = &fn_body_set_cont(*b);
+                break;
+            case fn_body_kind::SetTag:
+                load_rax(var(fn_body_set_tag_var(*b)));
+                imm(rcx, small(fn_body_set_tag_cidx(*b), 256));
+                m_asm.put(tier0::st::set8, 7);
+                b = &fn_body_set_tag_cont(*b);
+                break;
+            case fn_body_kind::USet:
+                load_rax(var(fn_body_uset_target(*b)));
+                m_asm.put(tier0::st::load_rcx, slot(var(fn_body_uset_source(*b))));
+                m_asm.put(tier0::st::set64, header + 8 * small(fn_body_uset_idx(*b), 4096));
+                b = &fn_body_uset_cont(*b);
+                break;
+            case fn_body_kind::SSet:
+                load_rax(var(fn_body_sset_target(*b)));
+                m_asm.put(tier0::st::load_rcx, slot(var(fn_body_sset_source(*b))));
+                m_asm.put(field_store(fn_body_sset_type(*b)),
+                          header + 8 * small(fn_body_sset_idx(*b), 4096) + small(fn_body_sset_offset(*b)));
+                b = &fn_body_sset_cont(*b);
+                break;
+            case fn_body_kind::Inc:
+                m_asm.put(tier0::st::load_rdi, slot(var(fn_body_inc_var(*b))));
+                count(small(fn_body_inc_val(*b)), true);
+                b = &fn_body_inc_cont(*b);
+                break;
+            case fn_body_kind::Dec:
+                for (size_t i = small(fn_body_dec_val(*b), 16); i; --i) {
+                    m_asm.put(tier0::st::load_rdi, slot(var(fn_body_dec_var(*b))));
+                    count(1, false);
+                }
+                b = &fn_body_dec_cont(*b);
+                break;
+            case fn_body_kind::Del:
+                m_asm.put(tier0::st::load_rdi, slot(var(fn_body_del_var(*b))));
+                host_call(del);
+                b = &fn_body_del_cont(*b);
+                break;
+            case fn_body_kind::Case:
+                cases(*b, depth);
+                done = true;
+                break;
+            case fn_body_kind::Ret:
+                load_arg(fn_body_ret_arg(*b));
+                m_asm.put(tier0::st::leave);
+                done = true;
+                break;
+            case fn_body_kind::Jmp: {
+                size_t id = small(fn_body_jmp_jp(*b)), i = m_joins.size();
+                while (i && m_joins[i-1].id != id) --i;
+                if (!i) decline();
+                auto const & j = m_joins[i-1];
+                auto const & ps = fn_body_jdecl_params(*j.body);
+                auto const & args = fn_body_jmp_args(*b);
+                if (ps.size() != args.size()) decline();
+                for (size_t k = 0; k < ps.size(); ++k) { load_arg(args[k]); store_rax(var(param_var(ps[k]))); }
+                m_asm.branch(tier0::st::jmp, j.target);
+                done = true;
+                break;
+            }
+            case fn_body_kind::Unreachable:
+                host_call(unreachable);
+                done = true;
+                break;
+            }
+        }
+        // A join point sees only those declared before it.
+        while (m_joins.size() > scope) {
+            auto j = m_joins.back();
+            m_joins.pop_back();
+            m_asm.bind(j.target);
+            body(fn_body_jdecl_body(*j.body), depth + 1);
+        }
+    }
+
+    tier0_compiler(interpreter & in, decl const & d) : m_interp(in), m_decl(d) {
+        m_vars = small(decl_max_var(d), max_vars + 1);
+        if (m_vars < decl_params(d).size() || decl_params(d).size() > max_args) decline();
+        // Locals, the outgoing vector, and the stack arguments of a native call.
+        m_frame = (8 * (m_vars + max_args + (max_args - 6)) + 15) & ~size_t(15);
+    }
+
+public:
+    static void * compile(interpreter & in, decl const & d, size_t & size) {
+        static tier0::arena & memory = *new tier0::arena(); // generated code can outlive static destructors
+        try {
+            tier0_compiler c(in, d);
+            c.m_asm.put(tier0::st::enter, c.m_frame);
+            for (size_t i = 0; i < decl_params(d).size(); ++i) {
+                c.m_asm.put(tier0::st::arg, 8 * i);
+                c.store_rax(i);
+            }
+            c.m_loop = c.m_asm.fresh();
+            c.m_asm.bind(c.m_loop);
+            c.body(decl_fun_body(d), 0);
+            c.slow_paths();
+            c.m_asm.link();
+            size = c.m_asm.size();
+            return memory.publish(c.m_asm.code());
+        } catch (...) {
+            // Unsupported, or a symbol this environment cannot resolve. Interpreting reports it.
+            return nullptr;
+        }
+    }
+};
+
+void * interpreter::tier0(sinter_meta_cache::entry & e) {
+    using entry = sinter_meta_cache::entry;
+    auto state = e.m_tier0.load(std::memory_order_acquire);
+    if (LEAN_LIKELY(state == entry::t0_ready)) return e.m_tier0_code;
+    if (state >= entry::t0_busy || !e.m_shared) return nullptr;
+    uint8_t next = state == entry::t0_new ? entry::t0_seen : entry::t0_busy;
+    if (!e.m_tier0.compare_exchange_strong(state, next, std::memory_order_acq_rel) || next != entry::t0_busy)
+        return nullptr;
+    auto const & cfg = sinter_env_config::get();
+    void * code = nullptr;
+    size_t size = 0;
+    auto start = std::chrono::steady_clock::now();
+    if (cfg.m_tier0 && tier0::arena::available()) code = tier0_compiler::compile(*this, e.ir(), size);
+    if (cfg.m_trace) {
+        sstream msg;
+        msg << "[ir-tier0] " << decl_fun_id(e.ir()) << (code ? " bytes=" : " declined bytes=") << size << " ns="
+            << std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+        fprintf(stderr, "%s\n", msg.str().c_str());
+    }
+    e.m_tier0_code = code;
+    e.m_tier0.store(code ? entry::t0_ready : entry::t0_none, std::memory_order_release);
+    return code;
+}
+
+value interpreter::run_tier0(void * code) {
+    check_system();
+    auto * f = reinterpret_cast<uint64 (*)(interpreter *, void const * const *, value const *)>(code);
+    return std::bit_cast<value>(f(this, tier0_compiler::entries(), m_arg_stack.data() + get_frame().m_arg_bp));
+}
+#else
+void * interpreter::tier0(sinter_meta_cache::entry &) { return nullptr; }
+value interpreter::run_tier0(void *) { lean_unreachable(); }
+#endif
+
 extern "C" object * lean_decl_get_sorry_dep(object * env, object * n);
 
 optional<name> get_sorry_dep(elab_environment const & env, name const & n) {
@@ -1935,6 +2683,28 @@ extern "C" LEAN_EXPORT object * lean_run_init(object * env, object * opts, objec
         return interp.run_init(TO_REF(name, decl), TO_REF(name, init_decl));
     });
 }
+}
+
+// Lock-free per-thread numeric transition hint cache for DiscrTree wide nodes.
+// Callers always validate index bounds and exact key equality against the trie.
+struct discr_tree_hint_slot {
+    uint64_t m_key;
+    uint64_t m_word;
+    uint32_t m_index;
+};
+static thread_local discr_tree_hint_slot g_discr_tree_hints[512]{};
+
+extern "C" LEAN_EXPORT size_t lean_discr_tree_hint_get(uint64_t key, uint64_t word) {
+    auto const & s = g_discr_tree_hints[key & 511];
+    return (s.m_key == key && s.m_word == word) ? static_cast<size_t>(s.m_index) : SIZE_MAX;
+}
+
+extern "C" LEAN_EXPORT obj_res lean_discr_tree_hint_set(uint64_t key, uint64_t word, size_t idx) {
+    auto & s = g_discr_tree_hints[key & 511];
+    s.m_key = key;
+    s.m_word = word;
+    s.m_index = static_cast<uint32_t>(idx);
+    return box(0);
 }
 
 void initialize_ir_interpreter() {
